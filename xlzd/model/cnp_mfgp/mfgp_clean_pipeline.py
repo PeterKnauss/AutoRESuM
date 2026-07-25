@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
-"""Clean multi-fidelity GP pipeline for categorical CNP shell outputs.
+"""Clean two-level autoregressive MF-GP pipeline for CNP outputs.
 
-Fidelity is read exclusively from the CNP CSV, where it originates from
-``file_manifest.csv``.  For shell simulations, each MF-GP input point is
-``(detector theta..., shell_index)`` so the shell distribution is preserved
-instead of being averaged across shell classes.
+The model uses two manifest-defined fidelities:
+- fidelity=0: low-fidelity CNP prediction ``y_cnp``
+- fidelity=1: high-fidelity simulation target ``y_raw``
 
-The model is a two-level autoregressive MF-GP (Kennedy-O'Hagan style):
-- LF GP on manifest-selected low-fidelity CNP probabilities
-- rho estimated at high-fidelity input points
-- discrepancy GP on high-fidelity shell occupation minus rho * LF prediction
+Four target-transform experiments are supported independently:
+``linear``, ``log_hf``, ``log_lf``, and ``log_both``.
+
+The standard plotting contract is deliberately small and consistent. Every
+experiment writes exactly three diagnostic figures:
+1. positive-quadrant MF-GP mean and uncertainty maps,
+2. one validation comparison point per unique HF theta with prediction error
+   bars and a visible truth-to-prediction residual,
+3. a validation parity plot with prediction uncertainty.
+
+The pipeline refuses to fit when there are too few unique LF/HF theta points
+for a meaningful two-dimensional GP instead of silently running a smoke test.
 """
 
 from __future__ import annotations
@@ -1163,92 +1170,80 @@ def _plot_mean_std_heatmaps(
     x_cols: Sequence[str],
     hf_points: Optional[np.ndarray],
     out_path: Path,
+    *,
+    title: str = "MF-GP high-fidelity prediction",
 ) -> None:
+    """Plot only the physical R>=0, Z>=0 quadrant.
+
+    ``std_hf`` is the one-sigma half-width in the displayed target space. Each
+    overlaid marker is one unique HF theta point; no mirrored copies are made.
+    """
+    grid_xy = np.asarray(grid_xy, dtype=float)
+    mean_hf = np.asarray(mean_hf, dtype=float).reshape(-1)
+    std_hf = np.asarray(std_hf, dtype=float).reshape(-1)
+    if grid_xy.ndim != 2 or grid_xy.shape[1] != 2:
+        raise ValueError(f"Expected a (n, 2) prediction grid, got {grid_xy.shape}")
+    if len(grid_xy) != len(mean_hf) or len(grid_xy) != len(std_hf):
+        raise ValueError("Grid, mean, and uncertainty arrays must have equal length")
+
+    positive = (grid_xy[:, 0] >= 0.0) & (grid_xy[:, 1] >= 0.0)
+    grid_xy = grid_xy[positive]
+    mean_hf = mean_hf[positive]
+    std_hf = std_hf[positive]
+    if not len(grid_xy):
+        raise ValueError("No R>=0, Z>=0 grid points are available for plotting")
+
     gx = np.unique(grid_xy[:, 0])
     gy = np.unique(grid_xy[:, 1])
     nx, ny = len(gx), len(gy)
-    Zm = mean_hf.reshape(ny, nx)
-    Zs = std_hf.reshape(ny, nx)
+    if nx * ny != len(grid_xy):
+        raise ValueError("Prediction grid is not a complete rectangular R-Z mesh")
 
-    # Visualization only: mirror centered theta extents into four quadrants so
-    # detector-symmetric structure is easier to inspect.
-    gx_plot = np.unique(np.concatenate([-gx, gx]))
-    gy_plot = np.unique(np.concatenate([-gy, gy]))
+    order = np.lexsort((grid_xy[:, 0], grid_xy[:, 1]))
+    Zm = mean_hf[order].reshape(ny, nx)
+    Zs = std_hf[order].reshape(ny, nx)
 
-    def _mirror_surface(z_base: np.ndarray) -> np.ndarray:
-        z_plot = np.empty((len(gy_plot), len(gx_plot)), dtype=float)
-        for iy, yv in enumerate(gy_plot):
-            src_y = int(np.argmin(np.abs(gy - abs(float(yv)))))
-            for ix, xv in enumerate(gx_plot):
-                src_x = int(np.argmin(np.abs(gx - abs(float(xv)))))
-                z_plot[iy, ix] = z_base[src_y, src_x]
-        return z_plot
+    points = None
+    if hf_points is not None and len(hf_points):
+        points = np.asarray(hf_points, dtype=float)
+        points = points[(points[:, 0] >= 0.0) & (points[:, 1] >= 0.0)]
+        if len(points):
+            points = np.unique(points, axis=0)
 
-    def _mirror_points(points: Optional[np.ndarray]) -> Optional[np.ndarray]:
-        if points is None or len(points) == 0:
-            return None
-        points = np.asarray(points, dtype=float)
-        mirrored = []
-        for sx in (-1.0, 1.0):
-            for sy in (-1.0, 1.0):
-                q = points.copy()
-                q[:, 0] *= sx
-                q[:, 1] *= sy
-                mirrored.append(q)
-        return np.vstack(mirrored)
+    fig, axes = plt.subplots(1, 2, figsize=(16, 6.8), constrained_layout=True)
 
-    Zm_plot = _mirror_surface(Zm)
-    Zs_plot = _mirror_surface(Zs)
-    hf_points_plot = _mirror_points(hf_points)
+    mean_levels = 24 if np.nanmax(Zm) > np.nanmin(Zm) else 2
+    std_levels = 24 if np.nanmax(Zs) > np.nanmin(Zs) else 2
+    im_mean = axes[0].contourf(gx, gy, Zm, levels=mean_levels, cmap="viridis")
+    im_std = axes[1].contourf(gx, gy, Zs, levels=std_levels, cmap="Reds")
 
-    fig, ax = plt.subplots(1, 2, figsize=(18, 8))
+    for axis in axes:
+        if points is not None and len(points):
+            axis.scatter(
+                points[:, 0],
+                points[:, 1],
+                s=38,
+                facecolor="white",
+                edgecolor="black",
+                linewidth=0.8,
+                alpha=0.95,
+                label=f"HF points (n={len(points)})",
+                zorder=4,
+            )
+            axis.legend(loc="best", fontsize=8, frameon=True)
+        axis.set_xlabel(x_cols[0])
+        axis.set_ylabel(x_cols[1])
+        axis.set_xlim(left=max(0.0, float(gx.min())))
+        axis.set_ylim(bottom=max(0.0, float(gy.min())))
+        axis.grid(alpha=0.16)
 
-    im1 = ax[0].contourf(gx_plot, gy_plot, Zm_plot, levels=24, cmap="viridis")
-    if hf_points_plot is not None and len(hf_points_plot):
-        ax[0].scatter(
-            hf_points_plot[:, 0],
-            hf_points_plot[:, 1],
-            s=32,
-            c="white",
-            edgecolor="black",
-            linewidth=0.7,
-            alpha=0.95,
-            label="HF points",
-        )
-    ax[0].axvline(0.0, color="white", lw=0.8, alpha=0.55)
-    ax[0].axhline(0.0, color="white", lw=0.8, alpha=0.55)
-    ax[0].set_title("4-Fold MF-GP Mean (HF)")
-    ax[0].set_xlabel(f"signed {x_cols[0]} mirror")
-    ax[0].set_ylabel(f"signed {x_cols[1]} mirror")
-    plt.colorbar(im1, ax=ax[0], label="mean")
-    if hf_points_plot is not None and len(hf_points_plot):
-        ax[0].legend(loc="best", fontsize=8, frameon=True)
-
-    im2 = ax[1].contourf(gx_plot, gy_plot, Zs_plot, levels=24, cmap="Reds")
-    if hf_points_plot is not None and len(hf_points_plot):
-        ax[1].scatter(
-            hf_points_plot[:, 0],
-            hf_points_plot[:, 1],
-            s=32,
-            c="white",
-            edgecolor="black",
-            linewidth=0.7,
-            alpha=0.95,
-            label="HF points",
-        )
-    ax[1].axvline(0.0, color="white", lw=0.8, alpha=0.55)
-    ax[1].axhline(0.0, color="white", lw=0.8, alpha=0.55)
-    ax[1].set_title("4-Fold MF-GP Std (HF)")
-    ax[1].set_xlabel(f"signed {x_cols[0]} mirror")
-    ax[1].set_ylabel(f"signed {x_cols[1]} mirror")
-    plt.colorbar(im2, ax=ax[1], label="std")
-    if hf_points_plot is not None and len(hf_points_plot):
-        ax[1].legend(loc="best", fontsize=8, frameon=True)
-
-    fig.tight_layout()
-    fig.savefig(out_path, dpi=170)
+    axes[0].set_title("Predicted HF mean")
+    axes[1].set_title("Predicted HF 1σ uncertainty")
+    fig.colorbar(im_mean, ax=axes[0], label="prediction")
+    fig.colorbar(im_std, ax=axes[1], label="1σ half-width")
+    fig.suptitle(title, fontsize=14)
+    fig.savefig(out_path, dpi=180)
     plt.close(fig)
-
 
 def _write_interactive_mean_std_surfaces_3d_html(
     grid_xy: np.ndarray,
@@ -1260,147 +1255,73 @@ def _write_interactive_mean_std_surfaces_3d_html(
     hf_std_values: Optional[np.ndarray],
     out_path: Path,
 ) -> bool:
+    """Optional positive-quadrant interactive surface retained for compatibility."""
     try:
         import plotly.graph_objects as go
         from plotly.subplots import make_subplots
     except Exception:
         return False
 
+    grid_xy = np.asarray(grid_xy, dtype=float)
+    positive = (grid_xy[:, 0] >= 0.0) & (grid_xy[:, 1] >= 0.0)
+    grid_xy = grid_xy[positive]
+    mean_hf = np.asarray(mean_hf, dtype=float).reshape(-1)[positive]
+    std_hf = np.asarray(std_hf, dtype=float).reshape(-1)[positive]
+
     gx = np.unique(grid_xy[:, 0])
     gy = np.unique(grid_xy[:, 1])
     nx, ny = len(gx), len(gy)
-    Zm = mean_hf.reshape(ny, nx)
-    Zs = std_hf.reshape(ny, nx)
+    order = np.lexsort((grid_xy[:, 0], grid_xy[:, 1]))
+    Zm = mean_hf[order].reshape(ny, nx)
+    Zs = std_hf[order].reshape(ny, nx)
+    X, Y = np.meshgrid(gx, gy, indexing="xy")
 
-    # Visualization only: mirror centered theta extents into four quadrants.
-    gx_plot = np.unique(np.concatenate([-gx, gx]))
-    gy_plot = np.unique(np.concatenate([-gy, gy]))
-    X, Y = np.meshgrid(gx_plot, gy_plot, indexing="xy")
-
-    def _mirror_surface(z_base: np.ndarray) -> np.ndarray:
-        z_plot = np.empty((len(gy_plot), len(gx_plot)), dtype=float)
-        for iy, yv in enumerate(gy_plot):
-            src_y = int(np.argmin(np.abs(gy - abs(float(yv)))))
-            for ix, xv in enumerate(gx_plot):
-                src_x = int(np.argmin(np.abs(gx - abs(float(xv)))))
-                z_plot[iy, ix] = z_base[src_y, src_x]
-        return z_plot
-
-    def _mirror_points(points: Optional[np.ndarray]) -> Optional[np.ndarray]:
-        if points is None or len(points) == 0:
-            return None
-        points = np.asarray(points, dtype=float)
-        mirrored = []
-        for sx in (-1.0, 1.0):
-            for sy in (-1.0, 1.0):
-                q = points.copy()
-                q[:, 0] *= sx
-                q[:, 1] *= sy
-                mirrored.append(q)
-        return np.vstack(mirrored)
-
-    def _mirror_values(values: Optional[np.ndarray], n_points: int) -> Optional[np.ndarray]:
-        if values is None:
-            return None
-        values = np.asarray(values, dtype=float).reshape(-1)
-        if len(values) != n_points:
-            return values
-        return np.tile(values, 4)
-
-    Zm_plot = _mirror_surface(Zm)
-    Zs_plot = _mirror_surface(Zs)
-    hf_points_plot = _mirror_points(hf_points)
-    n_hf_points = 0 if hf_points is None else len(hf_points)
-    hf_mean_values_plot = _mirror_values(hf_mean_values, n_hf_points)
-    hf_std_values_plot = _mirror_values(hf_std_values, n_hf_points)
+    points = None
+    if hf_points is not None and len(hf_points):
+        points = np.asarray(hf_points, dtype=float)
+        points = points[(points[:, 0] >= 0.0) & (points[:, 1] >= 0.0)]
+        if len(points):
+            points = np.unique(points, axis=0)
 
     fig = make_subplots(
         rows=1,
         cols=2,
         specs=[[{"type": "scene"}, {"type": "scene"}]],
-        subplot_titles=("MF-GP Mean Surface (HF)", "MF-GP Std Surface (HF)"),
+        subplot_titles=("MF-GP mean", "MF-GP 1σ uncertainty"),
         horizontal_spacing=0.04,
     )
-
     fig.add_trace(
-        go.Surface(
-            x=X,
-            y=Y,
-            z=Zm_plot,
-            colorscale="Viridis",
-            opacity=0.88,
-            contours={
-                "z": {"show": True, "usecolormap": True, "project_z": True, "highlightwidth": 1},
-            },
-            name="Mean surface",
-            showscale=True,
-            colorbar={"title": "mean", "x": 0.46},
-        ),
-        row=1,
-        col=1,
+        go.Surface(x=X, y=Y, z=Zm, colorscale="Viridis", opacity=0.88,
+                   name="Mean surface", showscale=True,
+                   colorbar={"title": "prediction", "x": 0.46}),
+        row=1, col=1,
     )
     fig.add_trace(
-        go.Surface(
-            x=X,
-            y=Y,
-            z=Zs_plot,
-            colorscale="Reds",
-            opacity=0.88,
-            contours={
-                "z": {"show": True, "usecolormap": True, "project_z": True, "highlightwidth": 1},
-            },
-            name="Std surface",
-            showscale=True,
-            colorbar={"title": "std", "x": 1.02},
-        ),
-        row=1,
-        col=2,
+        go.Surface(x=X, y=Y, z=Zs, colorscale="Reds", opacity=0.88,
+                   name="Uncertainty surface", showscale=True,
+                   colorbar={"title": "1σ", "x": 1.02}),
+        row=1, col=2,
     )
 
-    if hf_points_plot is not None and len(hf_points_plot):
-        z_mean = np.asarray(
-            hf_mean_values_plot if hf_mean_values_plot is not None else np.zeros(len(hf_points_plot)),
-            dtype=float,
-        )
-        z_std = np.asarray(
-            hf_std_values_plot if hf_std_values_plot is not None else np.zeros(len(hf_points_plot)),
-            dtype=float,
-        )
-        scatter_style = dict(
-            mode="markers",
-            marker={"size": 4, "color": "white", "line": {"color": "black", "width": 1}},
-            name="HF theta points",
-            showlegend=False,
-        )
-        fig.add_trace(
-            go.Scatter3d(x=hf_points_plot[:, 0], y=hf_points_plot[:, 1], z=z_mean, **scatter_style),
-            row=1,
-            col=1,
-        )
-        fig.add_trace(
-            go.Scatter3d(x=hf_points_plot[:, 0], y=hf_points_plot[:, 1], z=z_std, **scatter_style),
-            row=1,
-            col=2,
-        )
+    if points is not None and len(points):
+        z_mean = np.zeros(len(points)) if hf_mean_values is None else np.asarray(hf_mean_values, dtype=float)[:len(points)]
+        z_std = np.zeros(len(points)) if hf_std_values is None else np.asarray(hf_std_values, dtype=float)[:len(points)]
+        style = dict(mode="markers", marker={"size": 4, "color": "white", "line": {"color": "black", "width": 1}}, showlegend=False)
+        fig.add_trace(go.Scatter3d(x=points[:, 0], y=points[:, 1], z=z_mean, **style), row=1, col=1)
+        fig.add_trace(go.Scatter3d(x=points[:, 0], y=points[:, 1], z=z_std, **style), row=1, col=2)
 
-    scene_common = dict(
-        xaxis_title=x_cols[0],
-        yaxis_title=x_cols[1],
-        aspectmode="cube",
-        camera={"eye": {"x": 1.7, "y": 1.5, "z": 1.1}},
-    )
+    scene_common = dict(xaxis_title=x_cols[0], yaxis_title=x_cols[1], aspectmode="cube")
     fig.update_layout(
         template="plotly_white",
-        height=950,
-        width=1800,
+        height=850,
+        width=1600,
         margin=dict(l=10, r=10, t=60, b=10),
-        scene={**scene_common, "zaxis_title": "mean"},
-        scene2={**scene_common, "zaxis_title": "std"},
-        title="Interactive 4-Fold MF-GP Mean / Std Surfaces with Mirrored HF Theta Points",
+        scene={**scene_common, "zaxis_title": "prediction"},
+        scene2={**scene_common, "zaxis_title": "1σ half-width"},
+        title="MF-GP Mean / Uncertainty Surfaces (R≥0, Z≥0)",
     )
     fig.write_html(out_path, include_plotlyjs="cdn")
     return True
-
 
 def _plot_residual_heatmap(
     df_hf_pred: pd.DataFrame,
@@ -1787,6 +1708,291 @@ def _plot_across_theta_series(
     return y_true, y_pred, y_std
 
 
+
+_TRANSFORM_TITLES = {
+    "linear": "Normal MF-GP",
+    "log_hf": "Log HF: emulate log10(y_raw)",
+    "log_lf": "Log LF: use log10(y_cnp)",
+    "log_both": "Log HF + Log LF: use log10(y_raw) and log10(y_cnp)",
+}
+
+
+def _predict_in_chunks(
+    model: CleanAutoregressiveMFGP,
+    x: np.ndarray,
+    chunk_size: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    x = np.asarray(x, dtype=float)
+    chunk_size = max(1, int(chunk_size))
+    means: list[np.ndarray] = []
+    stds: list[np.ndarray] = []
+    for start in range(0, len(x), chunk_size):
+        mean, std, _, _ = model.predict(x[start:start + chunk_size])
+        means.append(np.asarray(mean, dtype=float))
+        stds.append(np.asarray(std, dtype=float))
+    if not means:
+        return np.empty(0, dtype=float), np.empty(0, dtype=float)
+    return np.concatenate(means), np.concatenate(stds)
+
+
+def _pow10_stable(values: np.ndarray) -> np.ndarray:
+    return np.power(10.0, np.clip(np.asarray(values, dtype=float), -300.0, 300.0))
+
+
+def _prediction_interval_in_output_space(
+    mean_model: np.ndarray,
+    std_model: np.ndarray,
+    *,
+    use_log_hf: bool,
+    sigma: float = 1.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    mean_model = np.asarray(mean_model, dtype=float)
+    std_model = np.maximum(np.asarray(std_model, dtype=float), 1e-12)
+    k = float(sigma)
+    if use_log_hf:
+        center = _pow10_stable(mean_model)
+        lower = _pow10_stable(mean_model - k * std_model)
+        upper = _pow10_stable(mean_model + k * std_model)
+    else:
+        center = mean_model.copy()
+        lower = mean_model - k * std_model
+        upper = mean_model + k * std_model
+    return center, lower, upper
+
+
+def _positive_prediction_grid(
+    runtime: MFGPRuntimeConfig,
+    x_lf: np.ndarray,
+    x_hf: np.ndarray,
+    points_per_axis: int,
+) -> np.ndarray:
+    if len(runtime.theta_headers) != 2:
+        raise ValueError(
+            "The requested R-Z map requires exactly two theta_headers; "
+            f"found {runtime.theta_headers}"
+        )
+    combined = np.vstack([x_lf, x_hf]).astype(float)
+    observed_lower = np.nanmin(combined, axis=0)
+    observed_upper = np.nanmax(combined, axis=0)
+
+    configured_lower = np.asarray(runtime.theta_min, dtype=float) if len(runtime.theta_min) == 2 else observed_lower
+    configured_upper = np.asarray(runtime.theta_max, dtype=float) if len(runtime.theta_max) == 2 else observed_upper
+    configured_valid = (
+        np.all(np.isfinite(configured_lower))
+        and np.all(np.isfinite(configured_upper))
+        and np.all(configured_upper > configured_lower)
+        and np.all(observed_lower >= configured_lower - 1e-9)
+        and np.all(observed_upper <= configured_upper + 1e-9)
+    )
+    lower = configured_lower if configured_valid else observed_lower
+    upper = configured_upper if configured_valid else observed_upper
+    lower = np.maximum(lower, 0.0)
+    if np.any(upper <= lower):
+        raise ValueError(
+            "Cannot construct a positive R-Z grid. Need non-degenerate positive "
+            f"bounds, got lower={lower.tolist()}, upper={upper.tolist()}."
+        )
+    n = max(2, int(points_per_axis))
+    axis0 = np.linspace(lower[0], upper[0], n)
+    axis1 = np.linspace(lower[1], upper[1], n)
+    gx, gy = np.meshgrid(axis0, axis1, indexing="xy")
+    return np.column_stack([gx.ravel(), gy.ravel()])
+
+
+def _minimum_point_count(input_dim: int) -> int:
+    # For two inputs this is four unique points: the smallest non-smoke-test
+    # design that can span both axes and leave at least one degree of freedom.
+    return max(4, int(input_dim) + 2)
+
+
+def _validate_unique_point_count(
+    frame: pd.DataFrame,
+    x_cols: Sequence[str],
+    *,
+    label: str,
+    minimum: int,
+    require_axis_span: bool,
+) -> None:
+    unique = frame[list(x_cols)].drop_duplicates()
+    n_unique = len(unique)
+    if n_unique < int(minimum):
+        raise ValueError(
+            f"MF-GP was not run: {label} has only {n_unique} unique theta points; "
+            f"at least {int(minimum)} are required. Add more data instead of "
+            "using the previous smoke-test path."
+        )
+    if require_axis_span:
+        missing_span = [column for column in x_cols if unique[column].nunique(dropna=False) < 2]
+        if missing_span:
+            raise ValueError(
+                f"MF-GP was not run: {label} does not span both theta axes. "
+                f"Need at least two unique values in {missing_span}."
+            )
+
+
+def _load_validation_hf_points(
+    validation_csv: str | Path,
+    x_cols: Sequence[str],
+    iteration: int,
+) -> pd.DataFrame:
+    path = Path(validation_csv).expanduser().resolve()
+    if not path.exists():
+        raise FileNotFoundError(f"Validation CNP CSV not found: {path}")
+    frame = _aggregate_rows(pd.read_csv(path), x_cols)
+    frame = frame[frame["iteration"].astype(int) == int(iteration)].copy()
+    if frame.empty:
+        raise ValueError(f"No validation rows found for iteration={iteration}: {path}")
+    fidelities = sorted(frame["fidelity"].astype(int).unique().tolist())
+    if FIDELITY_HF not in fidelities:
+        raise ValueError(
+            "Validation CSV must contain fidelity=1 HF rows; "
+            f"found fidelities {fidelities}."
+        )
+    return (
+        frame[frame["fidelity"].astype(int) == FIDELITY_HF]
+        .sort_values(list(x_cols), kind="mergesort")
+        .reset_index(drop=True)
+    )
+
+
+def _regression_metrics_with_coverage(
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    mean_model: np.ndarray,
+    std_model: np.ndarray,
+    *,
+    use_log_hf: bool,
+) -> dict[str, float]:
+    y_true = np.asarray(y_true, dtype=float)
+    y_pred = np.asarray(y_pred, dtype=float)
+    residual = y_pred - y_true
+    result = {
+        "mae": float(mean_absolute_error(y_true, y_pred)),
+        "rmse": float(np.sqrt(mean_squared_error(y_true, y_pred))),
+        "r2": float(r2_score(y_true, y_pred)) if len(y_true) >= 2 else float("nan"),
+        "mean_residual": float(np.mean(residual)),
+        "max_abs_residual": float(np.max(np.abs(residual))),
+    }
+    for k in (1, 2, 3):
+        _, lower, upper = _prediction_interval_in_output_space(
+            mean_model, std_model, use_log_hf=use_log_hf, sigma=float(k)
+        )
+        result[f"coverage_{k}sigma"] = float(np.mean((y_true >= lower) & (y_true <= upper)))
+    return result
+
+
+def _plot_validation_hf_points(
+    validation: pd.DataFrame,
+    x_cols: Sequence[str],
+    mean_model: np.ndarray,
+    std_model: np.ndarray,
+    out_path: Path,
+    *,
+    use_log_hf: bool,
+    title: str,
+) -> None:
+    """One visible truth/prediction comparison for each unique validation HF theta."""
+    y_true = validation["y_raw"].to_numpy(dtype=float)
+    y_pred, lower, upper = _prediction_interval_in_output_space(
+        mean_model, std_model, use_log_hf=use_log_hf, sigma=1.0
+    )
+    yerr = np.vstack([
+        np.maximum(y_pred - lower, 0.0),
+        np.maximum(upper - y_pred, 0.0),
+    ])
+    idx = np.arange(len(validation), dtype=int)
+
+    fig_width = max(10.0, min(20.0, 0.48 * len(validation) + 5.0))
+    fig, ax = plt.subplots(figsize=(fig_width, 6.2))
+
+    # The connector is the residual; the error bar is the model uncertainty.
+    ax.vlines(idx, y_true, y_pred, color="0.60", lw=1.1, alpha=0.8, label="truth-to-prediction residual")
+    ax.scatter(idx, y_true, marker="x", s=48, color="black", linewidth=1.3, label="HF truth")
+    ax.errorbar(
+        idx,
+        y_pred,
+        yerr=yerr,
+        fmt="o",
+        ms=5,
+        capsize=3,
+        elinewidth=1.1,
+        color="tab:blue",
+        ecolor="tab:blue",
+        alpha=0.9,
+        label="MF-GP prediction ±1σ",
+    )
+
+    labels = [
+        "(" + ", ".join(f"{float(row[column]):g}" for column in x_cols) + ")"
+        for _, row in validation.iterrows()
+    ]
+    if len(labels) <= 30:
+        ax.set_xticks(idx)
+        ax.set_xticklabels(labels, rotation=55, ha="right", fontsize=8)
+        ax.set_xlabel(f"HF theta point ({', '.join(x_cols)})")
+    else:
+        ax.set_xlabel(f"HF point index (sorted by {', '.join(x_cols)})")
+
+    inside = (y_true >= lower) & (y_true <= upper)
+    ax.set_ylabel("HF target / MF-GP prediction")
+    ax.set_title(f"{title}\nEach marker is one unique validation HF theta point")
+    ax.grid(True, alpha=0.25)
+    handles, legend_labels = ax.get_legend_handles_labels()
+    extra = Line2D([0], [0], color="none", label=f"within 1σ: {int(inside.sum())}/{len(inside)}")
+    ax.legend(handles + [extra], legend_labels + [extra.get_label()], loc="best", fontsize=8, frameon=True)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=180)
+    plt.close(fig)
+
+
+def _plot_validation_parity_pointwise(
+    y_true: np.ndarray,
+    mean_model: np.ndarray,
+    std_model: np.ndarray,
+    out_path: Path,
+    *,
+    use_log_hf: bool,
+    title: str,
+) -> None:
+    y_true = np.asarray(y_true, dtype=float)
+    y_pred, lower, upper = _prediction_interval_in_output_space(
+        mean_model, std_model, use_log_hf=use_log_hf, sigma=1.0
+    )
+    yerr = np.vstack([
+        np.maximum(y_pred - lower, 0.0),
+        np.maximum(upper - y_pred, 0.0),
+    ])
+
+    fig, ax = plt.subplots(figsize=(6.8, 6.4))
+    ax.errorbar(
+        y_true,
+        y_pred,
+        yerr=yerr,
+        fmt="o",
+        ms=5,
+        capsize=3,
+        elinewidth=1.0,
+        color="tab:blue",
+        ecolor="tab:blue",
+        alpha=0.82,
+    )
+    lo = float(min(np.min(y_true), np.min(lower)))
+    hi = float(max(np.max(y_true), np.max(upper)))
+    if np.isclose(lo, hi):
+        pad = max(abs(lo) * 0.05, 1e-6)
+        lo, hi = lo - pad, hi + pad
+    ax.plot([lo, hi], [lo, hi], "k--", lw=1.0, label="perfect prediction")
+    ax.set_xlim(lo, hi)
+    ax.set_ylim(lo, hi)
+    ax.set_xlabel("HF truth (y_raw)")
+    ax.set_ylabel("MF-GP prediction")
+    ax.set_title(f"{title}\nValidation parity with ±1σ prediction uncertainty")
+    ax.grid(True, alpha=0.28)
+    ax.legend(loc="best", fontsize=8)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=180)
+    plt.close(fig)
+
 def run_clean_mfgp(
     config_path: str | Path,
     cnp_csv: Optional[str | Path] = None,
@@ -1799,27 +2005,29 @@ def run_clean_mfgp(
     prefer_validation_csv: bool = False,
     predict_chunk_size: int = 20000,
     verbose: bool = True,
+    min_lf_points: Optional[int] = None,
+    min_hf_points: Optional[int] = None,
+    min_validation_points: int = 3,
+    require_validation: bool = True,
 ) -> MFGPResult:
-    """Fit the distribution-aware MF-GP without changing the CNP file contract.
+    """Fit one scalar two-level MF-GP target-transform experiment.
 
-    ``target_transform``, ``log_epsilon``, and ``predict_chunk_size`` remain in
-    the signature for notebook and CLI compatibility. Complete probability
-    distributions are represented with CLR+PCA, so only the linear mode is used.
+    The fit is rejected before GP optimization when there are too few unique
+    theta points. The three standard figures are a positive-quadrant mean/std
+    map, a pointwise validation comparison, and a validation parity plot.
     """
-
-    del log_epsilon, predict_chunk_size
     t0 = time.time()
     runtime = load_runtime_config(config_path)
     runtime.out_dir_mfgp.mkdir(parents=True, exist_ok=True)
-
-    requested_transform = _target_transform_suffix(target_transform)
-    if requested_transform != "linear" and verbose:
-        print(
-            f"[warn] target_transform={requested_transform!r} is ignored for the "
-            "distribution model; CLR+PCA supplies the probability-space transform."
-        )
-    transform_mode = "linear"
+    transform_mode = _target_transform_suffix(target_transform)
+    experiment_title = _TRANSFORM_TITLES[transform_mode]
     artifact_tag = f"{runtime.version}_{transform_mode}"
+    x_cols = list(runtime.theta_headers)
+    if len(x_cols) != 2:
+        raise ValueError(
+            "This plotting workflow requires exactly two theta_headers for the R-Z maps; "
+            f"found {x_cols}."
+        )
 
     cnp_csv_path = (
         Path(cnp_csv).expanduser().resolve()
@@ -1836,232 +2044,238 @@ def run_clean_mfgp(
         )
 
     if verbose:
-        print(f"[stage] Using CNP CSV: {cnp_csv_path}")
-        print("[stage] Pivoting shell rows into one distribution per geometry/fidelity...")
+        print(f"=== {experiment_title} ===")
+        print(f"[stage] Training CNP CSV: {cnp_csv_path}")
 
-    data = load_geometry_distribution_data(
+    _, lf, hf, selected_lf, selected_hf = load_mfgp_training_data(
         cnp_csv_path,
-        theta_headers=runtime.theta_headers,
-        n_shells=runtime.n_shells,
+        x_cols=x_cols,
         iteration=iteration,
-        require_both_fidelities=True,
-        epsilon=runtime.pca_epsilon,
     )
-    lf_mask = data.frame["fidelity"].astype(int).to_numpy() == FIDELITY_LF
-    hf_mask = data.frame["fidelity"].astype(int).to_numpy() == FIDELITY_HF
-    lf_frame = data.frame.loc[lf_mask, runtime.theta_headers].reset_index(drop=True)
-    hf_frame = data.frame.loc[hf_mask, runtime.theta_headers].reset_index(drop=True)
-    x_lf = data.theta[lf_mask]
-    x_hf = data.theta[hf_mask]
-    lf_distributions = data.cnp_distributions[lf_mask]
-    hf_distributions = data.raw_distributions[hf_mask]
 
-    if len(x_lf) < 1 or len(x_hf) < 1:
-        raise ValueError("Need at least one LF and one HF detector geometry")
-    if min(len(x_lf), len(x_hf)) < 3 and verbose:
-        print(
-            "[warn] Fewer than three LF or HF geometries are available. "
-            "This is valid for an end-to-end smoke test, but it cannot establish "
-            "reliable geometry interpolation."
+    default_minimum = _minimum_point_count(len(x_cols))
+    minimum_lf = default_minimum if min_lf_points is None else int(min_lf_points)
+    minimum_hf = default_minimum if min_hf_points is None else int(min_hf_points)
+    _validate_unique_point_count(
+        lf, x_cols, label="LF training data", minimum=minimum_lf, require_axis_span=True
+    )
+    _validate_unique_point_count(
+        hf, x_cols, label="HF training data", minimum=minimum_hf, require_axis_span=True
+    )
+
+    val_csv_path: Optional[Path]
+    if validation_csv is not None:
+        val_csv_path = Path(validation_csv).expanduser().resolve()
+    else:
+        val_csv_path = _resolve_optional_validation_csv(runtime)
+    if require_validation and val_csv_path is None:
+        raise ValueError(
+            "MF-GP was not run: a validation CSV is required to produce the three "
+            "requested diagnostic plots. Pass validation_csv=validation_prediction.mfgp_path."
         )
 
-    mean_lf_uncertainty = float(np.nanmean(data.cnp_uncertainties[lf_mask]))
-    alpha_lf = max(mean_lf_uncertainty**2, 1e-10)
+    validation_hf: Optional[pd.DataFrame] = None
+    if val_csv_path is not None:
+        validation_hf = _load_validation_hf_points(val_csv_path, x_cols, iteration)
+        _validate_unique_point_count(
+            validation_hf,
+            x_cols,
+            label="HF validation data",
+            minimum=max(1, int(min_validation_points)),
+            require_axis_span=False,
+        )
+        if verbose:
+            print(f"[stage] Validation CNP CSV: {val_csv_path}")
+
+    x_lf = lf[x_cols].to_numpy(dtype=float)
+    x_hf = hf[x_cols].to_numpy(dtype=float)
+    y_lf_raw = lf["y_cnp"].to_numpy(dtype=float)
+    y_hf_raw = hf["y_raw"].to_numpy(dtype=float)
+    y_lf, y_hf, eps, use_log_lf, use_log_hf = _transform_mfgp_targets(
+        y_lf_raw,
+        y_hf_raw,
+        transform_mode,
+        eps=log_epsilon,
+    )
+
+    lf_sigma = np.maximum(lf["y_cnp_err"].to_numpy(dtype=float), 1e-12)
+    if use_log_lf:
+        lf_sigma = _log_sigma_from_linear(y_lf_raw, lf_sigma, eps)
+    alpha_lf = max(float(np.mean(np.square(lf_sigma))), 1e-10)
     alpha_hf = 1e-10
-    model = DistributionAutoregressiveMFGP(
-        pca_components=runtime.pca_components,
-        pca_epsilon=runtime.pca_epsilon,
+
+    model = CleanAutoregressiveMFGP(
         random_state=random_state,
         alpha_lf=alpha_lf,
         alpha_hf=alpha_hf,
     )
     model.fit(
         x_lf=x_lf,
-        distributions_lf=lf_distributions,
+        y_lf=y_lf,
         x_hf=x_hf,
-        distributions_hf=hf_distributions,
+        y_hf=y_hf,
         verbose=verbose,
     )
 
-    hf_prediction = model.predict_distribution(
+    hf_mean_model, hf_std_model = _predict_in_chunks(model, x_hf, predict_chunk_size)
+    hf_pred, _, _ = _prediction_interval_in_output_space(
+        hf_mean_model, hf_std_model, use_log_hf=use_log_hf
+    )
+    training_metrics = _regression_metrics_with_coverage(
+        y_hf_raw,
+        hf_pred,
+        hf_mean_model,
+        hf_std_model,
+        use_log_hf=use_log_hf,
+    )
+
+    grid_xy = _positive_prediction_grid(runtime, x_lf, x_hf, grid_points_per_axis)
+    grid_mean_model, grid_std_model = _predict_in_chunks(model, grid_xy, predict_chunk_size)
+    grid_pred, grid_lower, grid_upper = _prediction_interval_in_output_space(
+        grid_mean_model, grid_std_model, use_log_hf=use_log_hf
+    )
+    grid_uncertainty = 0.5 * np.maximum(grid_upper - grid_lower, 0.0)
+
+    pred_csv = runtime.out_dir_mfgp / f"mfgp_{artifact_tag}_hf_training_predictions_iter{iteration}.csv"
+    grid_csv = runtime.out_dir_mfgp / f"mfgp_{artifact_tag}_positive_grid_iter{iteration}.csv"
+    hf_output = hf[x_cols + ["y_raw", "y_cnp", "y_cnp_err"]].copy()
+    hf_output["mf_mean_model_space"] = hf_mean_model
+    hf_output["mf_std_model_space"] = hf_std_model
+    hf_output["mf_prediction"] = hf_pred
+    _, hf_lower, hf_upper = _prediction_interval_in_output_space(
+        hf_mean_model, hf_std_model, use_log_hf=use_log_hf
+    )
+    hf_output["mf_lower_1sigma"] = hf_lower
+    hf_output["mf_upper_1sigma"] = hf_upper
+    hf_output["residual"] = hf_pred - y_hf_raw
+    hf_output.to_csv(pred_csv, index=False)
+
+    grid_output = pd.DataFrame(grid_xy, columns=x_cols)
+    grid_output["mf_mean_model_space"] = grid_mean_model
+    grid_output["mf_std_model_space"] = grid_std_model
+    grid_output["mf_prediction"] = grid_pred
+    grid_output["mf_lower_1sigma"] = grid_lower
+    grid_output["mf_upper_1sigma"] = grid_upper
+    grid_output["mf_uncertainty_1sigma"] = grid_uncertainty
+    grid_output.to_csv(grid_csv, index=False)
+
+    mean_std_plot = runtime.out_dir_mfgp / f"mfgp_{artifact_tag}_mean_uncertainty_positive_iter{iteration}.png"
+    _plot_mean_std_heatmaps(
+        grid_xy,
+        grid_pred,
+        grid_uncertainty,
+        x_cols,
         x_hf,
-        mc_samples=runtime.distribution_mc_samples,
-        random_state=random_state,
-    )
-    training_metrics = _distribution_metrics(
-        hf_distributions,
-        hf_prediction["mean"],
+        mean_std_plot,
+        title=f"{experiment_title}: MF-GP prediction over R≥0, Z≥0",
     )
 
-    grid_geometry = _geometry_grid_frame(
-        runtime,
-        x_lf,
-        x_hf,
-        grid_points_per_axis,
-    )
-    grid_prediction = model.predict_distribution(
-        grid_geometry[runtime.theta_headers].to_numpy(dtype=float),
-        mc_samples=runtime.distribution_mc_samples,
-        random_state=random_state + 1,
-    )
-
-    pred_csv = runtime.out_dir_mfgp / f"mfgp_{artifact_tag}_predictions_iter{iteration}.csv"
-    grid_csv = runtime.out_dir_mfgp / f"mfgp_{artifact_tag}_grid_iter{iteration}.csv"
-    _prediction_rows(
-        hf_frame,
-        hf_prediction,
-        iteration=iteration,
-        fidelity=FIDELITY_HF,
-        truth=hf_distributions,
-    ).to_csv(pred_csv, index=False)
-    _prediction_rows(
-        grid_geometry,
-        grid_prediction,
-        iteration=iteration,
-        fidelity=FIDELITY_HF,
-        truth=None,
-    ).to_csv(grid_csv, index=False)
-
+    validation_point_plot: Optional[Path] = None
+    validation_parity_plot: Optional[Path] = None
     validation_metrics: Optional[dict[str, float]] = None
-    validation_prediction: Optional[dict[str, np.ndarray]] = None
-    validation_frame: Optional[pd.DataFrame] = None
-    validation_truth: Optional[np.ndarray] = None
-    val_csv = (
-        Path(validation_csv).expanduser().resolve()
-        if validation_csv is not None
-        else _resolve_optional_validation_csv(runtime)
-    )
-    if val_csv is not None and val_csv.exists():
-        validation_data = load_geometry_distribution_data(
-            val_csv,
-            theta_headers=runtime.theta_headers,
-            n_shells=runtime.n_shells,
-            iteration=iteration,
-            require_both_fidelities=False,
-            epsilon=runtime.pca_epsilon,
+    validation_prediction_csv: Optional[Path] = None
+    if validation_hf is not None:
+        x_val = validation_hf[x_cols].to_numpy(dtype=float)
+        val_mean_model, val_std_model = _predict_in_chunks(model, x_val, predict_chunk_size)
+        y_val = validation_hf["y_raw"].to_numpy(dtype=float)
+        val_pred, val_lower, val_upper = _prediction_interval_in_output_space(
+            val_mean_model, val_std_model, use_log_hf=use_log_hf
         )
-        validation_fidelities = sorted(
-            validation_data.frame["fidelity"].astype(int).unique().tolist()
+        validation_metrics = _regression_metrics_with_coverage(
+            y_val,
+            val_pred,
+            val_mean_model,
+            val_std_model,
+            use_log_hf=use_log_hf,
         )
-        if validation_fidelities != [FIDELITY_HF]:
-            raise ValueError(
-                "Validation CNP CSV must contain only fidelity=1 HF data; "
-                f"found {validation_fidelities}"
-            )
-        validation_frame = validation_data.frame[runtime.theta_headers].reset_index(drop=True)
-        validation_truth = validation_data.raw_distributions
-        validation_prediction = model.predict_distribution(
-            validation_data.theta,
-            mc_samples=runtime.distribution_mc_samples,
-            random_state=random_state + 2,
-        )
-        validation_metrics = _distribution_metrics(
-            validation_truth,
-            validation_prediction["mean"],
-        )
-    elif verbose:
-        print("[info] No validation CNP CSV supplied; skipping held-out diagnostics.")
 
-    pca = model.compressor.pca
-    if pca is None:
-        raise RuntimeError("PCA compressor was not fitted")
-    explained = np.nan_to_num(pca.explained_variance_ratio_, nan=0.0)
-    rho_values = [float(component.rho) for component in model.models]
+        validation_prediction_csv = runtime.out_dir_mfgp / f"mfgp_{artifact_tag}_validation_predictions_iter{iteration}.csv"
+        val_output = validation_hf[x_cols + ["y_raw"]].copy()
+        val_output["mf_mean_model_space"] = val_mean_model
+        val_output["mf_std_model_space"] = val_std_model
+        val_output["mf_prediction"] = val_pred
+        val_output["mf_lower_1sigma"] = val_lower
+        val_output["mf_upper_1sigma"] = val_upper
+        val_output["residual"] = val_pred - y_val
+        val_output["absolute_residual"] = np.abs(val_output["residual"])
+        val_output["within_1sigma"] = (y_val >= val_lower) & (y_val <= val_upper)
+        val_output.to_csv(validation_prediction_csv, index=False)
+
+        validation_point_plot = runtime.out_dir_mfgp / f"mfgp_{artifact_tag}_validation_hf_points_iter{iteration}.png"
+        validation_parity_plot = runtime.out_dir_mfgp / f"mfgp_{artifact_tag}_validation_parity_iter{iteration}.png"
+        _plot_validation_hf_points(
+            validation_hf,
+            x_cols,
+            val_mean_model,
+            val_std_model,
+            validation_point_plot,
+            use_log_hf=use_log_hf,
+            title=f"{experiment_title}: validation HF truth vs prediction",
+        )
+        _plot_validation_parity_pointwise(
+            y_val,
+            val_mean_model,
+            val_std_model,
+            validation_parity_plot,
+            use_log_hf=use_log_hf,
+            title=experiment_title,
+        )
 
     model_json = runtime.out_dir_mfgp / f"mfgp_{artifact_tag}_model_iter{iteration}.json"
-    model_json.write_text(
-        json.dumps(
-            {
-                "version": runtime.version,
-                "config_path": str(runtime.config_path),
-                "cnp_csv": str(cnp_csv_path),
-                "iteration": int(iteration),
-                "fidelity_definition": {"0": "low fidelity", "1": "high fidelity"},
-                "fidelity_source": "file_manifest.csv via CNP CSV",
-                "theta_headers": runtime.theta_headers,
-                "n_shells": int(runtime.n_shells),
-                "internal_row_structure": (
-                    "one row per detector geometry and fidelity with ordered shell-probability lists"
-                ),
-                "distribution_representation": "centered-log-ratio PCA",
-                "n_pca_components": int(pca.n_components_),
-                "pca_explained_variance_ratio": explained.tolist(),
-                "pca_cumulative_explained_variance": float(explained.sum()),
-                "rho_by_component": rho_values,
-                "n_lf_geometries": int(len(x_lf)),
-                "n_hf_geometries": int(len(x_hf)),
-                "alpha_lf": float(alpha_lf),
-                "alpha_hf": float(alpha_hf),
-                "distribution_mc_samples": int(runtime.distribution_mc_samples),
-                "serialization": "metadata only; no cloudpickle dependency",
-            },
-            indent=2,
-        )
-    )
+    model_json.write_text(json.dumps({
+        "version": runtime.version,
+        "config_path": str(runtime.config_path),
+        "cnp_csv": str(cnp_csv_path),
+        "validation_csv": str(val_csv_path) if val_csv_path is not None else None,
+        "iteration": int(iteration),
+        "target_transform": transform_mode,
+        "use_log_lf": bool(use_log_lf),
+        "use_log_hf": bool(use_log_hf),
+        "log_epsilon": float(eps),
+        "theta_headers": x_cols,
+        "fidelity_definition": {"0": "low fidelity y_cnp", "1": "high fidelity y_raw"},
+        "selected_lf": int(selected_lf),
+        "selected_hf": int(selected_hf),
+        "n_lf_points": int(len(lf)),
+        "n_hf_points": int(len(hf)),
+        "n_validation_hf_points": int(len(validation_hf)) if validation_hf is not None else 0,
+        "minimum_lf_points": int(minimum_lf),
+        "minimum_hf_points": int(minimum_hf),
+        "minimum_validation_points": int(min_validation_points),
+        "rho": float(model.rho),
+        "alpha_lf": float(alpha_lf),
+        "alpha_hf": float(alpha_hf),
+        "lf_kernel": str(model.gp_lf.kernel_) if model.gp_lf is not None else None,
+        "hf_discrepancy_kernel": str(model.gp_d.kernel_) if model.gp_d is not None else None,
+    }, indent=2))
 
     metrics_json = runtime.out_dir_mfgp / f"mfgp_{artifact_tag}_metrics_iter{iteration}.json"
-    metrics_json.write_text(
-        json.dumps(
-            {
-                "hf_training": training_metrics,
-                "hf_validation": validation_metrics,
-                "n_lf_geometries": int(len(x_lf)),
-                "n_hf_geometries": int(len(x_hf)),
-                "n_pca_components": int(pca.n_components_),
-                "rho_by_component": rho_values,
-            },
-            indent=2,
-        )
-    )
-
-    data_plot = runtime.out_dir_mfgp / f"mfgp_{artifact_tag}_hf_observations_iter{iteration}.png"
-    mean_std_plot = runtime.out_dir_mfgp / f"mfgp_{artifact_tag}_mean_std_iter{iteration}.png"
-    _plot_distribution_observations(
-        hf_frame,
-        hf_distributions,
-        data_plot,
-        "HF observed shell distributions",
-    )
-    _plot_distribution_predictions(
-        hf_frame,
-        hf_prediction,
-        mean_std_plot,
-        "HF training distributions: MF-GP reconstruction",
-        truth=hf_distributions,
-    )
-
-    coverage_plot: Optional[Path] = None
-    validation_parity_plot: Optional[Path] = None
-    validation_across_theta_linear_plot: Optional[Path] = None
-    if validation_prediction is not None and validation_frame is not None and validation_truth is not None:
-        validation_across_theta_linear_plot = (
-            runtime.out_dir_mfgp
-            / f"mfgp_{artifact_tag}_validation_shell_distributions_iter{iteration}.png"
-        )
-        _plot_distribution_predictions(
-            validation_frame,
-            validation_prediction,
-            validation_across_theta_linear_plot,
-            "Held-out HF shell distributions",
-            truth=validation_truth,
-        )
-        coverage_plot = validation_across_theta_linear_plot
-        validation_parity_plot = validation_across_theta_linear_plot
+    metrics_json.write_text(json.dumps({
+        "transform": transform_mode,
+        "training": training_metrics,
+        "validation": validation_metrics,
+        "n_lf_points": int(len(lf)),
+        "n_hf_points": int(len(hf)),
+        "n_validation_hf_points": int(len(validation_hf)) if validation_hf is not None else 0,
+        "rho": float(model.rho),
+        "prediction_csv": str(pred_csv),
+        "validation_prediction_csv": str(validation_prediction_csv) if validation_prediction_csv is not None else None,
+    }, indent=2))
 
     elapsed = time.time() - t0
     if verbose:
         print(
-            f"[done] Distribution MF-GP complete | LF geometries={len(x_lf)} | "
-            f"HF geometries={len(x_hf)} | shells={runtime.n_shells} | "
-            f"PCA components={pca.n_components_}"
+            f"[done] {experiment_title} | LF points={len(lf)} | HF points={len(hf)} | "
+            f"validation HF points={0 if validation_hf is None else len(validation_hf)}"
         )
-        print(
-            "[done] HF distribution metrics: "
-            f"RMSE={training_metrics['mean_shell_rmse']:.6g}, "
-            f"TV={training_metrics['mean_total_variation']:.6g}, "
-            f"JS={training_metrics['mean_jensen_shannon']:.6g}"
-        )
-        print(f"[done] Outputs -> {runtime.out_dir_mfgp}")
+        if validation_metrics is not None:
+            print(
+                "[done] Validation: "
+                f"RMSE={validation_metrics['rmse']:.6g}, "
+                f"MAE={validation_metrics['mae']:.6g}, "
+                f"1σ coverage={validation_metrics['coverage_1sigma']:.3f}"
+            )
+        print(f"[done] Three plots -> {mean_std_plot}, {validation_point_plot}, {validation_parity_plot}")
         print(f"[done] Elapsed: {elapsed:.1f}s")
 
     return MFGPResult(
@@ -2070,20 +2284,20 @@ def run_clean_mfgp(
         metrics_json=metrics_json,
         prediction_csv=pred_csv,
         grid_csv=grid_csv,
-        data_plot=data_plot,
-        parity_plot=None,
+        data_plot=None,
+        parity_plot=validation_parity_plot,
         mean_std_plot=mean_std_plot,
         mean_std_plot_3d_html=None,
         residual_plot=None,
         theta_group_plot_dir=None,
-        across_theta_plot=validation_across_theta_linear_plot,
+        across_theta_plot=validation_point_plot,
         across_theta_zoom_plot=None,
-        coverage_plot=coverage_plot,
+        coverage_plot=None,
         validation_parity_plot=validation_parity_plot,
         train_across_theta_linear_plot=None,
         train_across_theta_log_linear_sigma_plot=None,
         train_across_theta_log_log_sigma_plot=None,
-        validation_across_theta_linear_plot=validation_across_theta_linear_plot,
+        validation_across_theta_linear_plot=validation_point_plot,
         validation_across_theta_log_linear_sigma_plot=None,
         validation_across_theta_log_log_sigma_plot=None,
         train_parity_linear_plot=None,
@@ -2103,31 +2317,41 @@ def run_mfgp_transform_suite(
     random_state: int = 42,
     predict_chunk_size: int = 20000,
     verbose: bool = True,
+    min_lf_points: Optional[int] = None,
+    min_hf_points: Optional[int] = None,
+    min_validation_points: int = 3,
 ) -> Dict[str, MFGPResult]:
-    """Compatibility wrapper; the distribution model has one CLR+PCA mode."""
-    del transforms
-    if verbose:
-        print(
-            "[info] --all-transforms is retained for compatibility, but the "
-            "distribution MF-GP runs once using CLR+PCA."
-        )
-    result = run_clean_mfgp(
-        config_path=config_path,
-        cnp_csv=cnp_csv,
-        validation_csv=validation_csv,
-        iteration=iteration,
-        target_transform="linear",
-        log_epsilon=log_epsilon,
-        grid_points_per_axis=grid_points_per_axis,
-        random_state=random_state,
-        predict_chunk_size=predict_chunk_size,
-        verbose=verbose,
-    )
-    return {"linear": result}
+    """Run each requested transform as an independent MF-GP experiment."""
+    normalized: list[str] = []
+    for transform in transforms:
+        mode = _target_transform_suffix(transform)
+        if mode not in normalized:
+            normalized.append(mode)
+    if not normalized:
+        raise ValueError("At least one target transform must be requested")
 
+    results: Dict[str, MFGPResult] = {}
+    for mode in normalized:
+        results[mode] = run_clean_mfgp(
+            config_path=config_path,
+            cnp_csv=cnp_csv,
+            validation_csv=validation_csv,
+            iteration=iteration,
+            target_transform=mode,
+            log_epsilon=log_epsilon,
+            grid_points_per_axis=grid_points_per_axis,
+            random_state=int(random_state),
+            predict_chunk_size=predict_chunk_size,
+            verbose=verbose,
+            min_lf_points=min_lf_points,
+            min_hf_points=min_hf_points,
+            min_validation_points=min_validation_points,
+            require_validation=True,
+        )
+    return results
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Distribution-aware multi-fidelity GP pipeline for CNP shell probabilities")
+    p = argparse.ArgumentParser(description="Two-level MF-GP transform suite for CNP low-fidelity and HF simulation targets")
     p.add_argument("--config", type=str, default=str(_default_config_path()), help="Path to XLZD settings.yaml")
     p.add_argument("--cnp-csv", type=str, default=None, help="Optional explicit CNP output CSV")
     p.add_argument("--validation-csv", type=str, default=None, help="Optional explicit validation CSV for extra plots")
@@ -2137,10 +2361,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=str,
         default="linear",
         choices=["linear", "log_hf", "log_lf", "log_both"],
-        help="Compatibility option. The distribution model always uses CLR+PCA internally.",
+        help="Target transform used for this MF-GP experiment.",
     )
     p.add_argument("--log-epsilon", type=float, default=None, help="Optional explicit epsilon for log target transforms")
-    p.add_argument("--all-transforms", action="store_true", help="Compatibility option; runs the CLR+PCA distribution model once")
+    p.add_argument("--all-transforms", action="store_true", help="Run linear, log_hf, log_lf, and log_both as four independent experiments")
     p.add_argument("--grid-points", type=int, default=120, help="Grid points per axis")
     p.add_argument("--predict-chunk-size", type=int, default=20000, help="Chunk size for prediction progress")
     p.add_argument("--random-state", type=int, default=42, help="Random seed")
