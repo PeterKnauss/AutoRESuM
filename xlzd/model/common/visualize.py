@@ -16,7 +16,7 @@ Current plotting functionality:
 
 from __future__ import annotations
 
-import glob
+import glob, sys
 from pathlib import Path
 from typing import Optional, Sequence
 
@@ -28,7 +28,20 @@ from scipy.optimize import curve_fit
 from matplotlib.colors import LogNorm
 from matplotlib.ticker import FuncFormatter
 
-from shells import (
+def find_repo_root(start: Path | None=None) -> Path:
+    """Find the repository root containing the generic CNP and MF-GP modules."""
+    start = (start or Path.cwd()).resolve()
+    for candidate in [start, *start.parents]:
+        if (candidate / 'cnp.py').exists() and (candidate / 'mfgp.py').exists():
+            return candidate
+    raise RuntimeError('Could not find the XLZD repo root from the current working directory.')
+
+
+REPO_ROOT = find_repo_root()
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from positional_shells.shells import (
     ShellConfig,
     build_shell_table,
     positive_shells_for_block,

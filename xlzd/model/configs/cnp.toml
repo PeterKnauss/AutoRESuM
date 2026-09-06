@@ -5,7 +5,7 @@ seed = 42
 device = "auto"  # "auto", "cuda", or "cpu"
 
 [training]
-epochs = 15
+epochs = 3
 steps_per_epoch = 1000
 batch_size = 1200
 # validation_batch_size = 300
