@@ -1,16 +1,18 @@
 [run]
-version = "shell_v1"
-output_dir = "../outputs/cnp"
+version = "cnp_v1"
+output_dir = "../outputs/energy/cnp"
 seed = 42
-device = "auto"  # "auto", "cuda", or "cpu"
+device = "cuda"  # "auto", "cuda", or "cpu"
 
 [training]
-epochs = 3
+epochs = 30
 steps_per_epoch = 1000
-batch_size = 1200
+batch_size = 5000
 # validation_batch_size = 300
-use_full_epochs = false  # false = randomly sampled batches, true = one full pass through data per epoch
+use_full_epochs = true  # false = randomly sampled batches, true = one full pass through data per epoch
 monitor_every = 1000
+warmup_steps = 0 # Number of steps to warmup the model and get it over the marginal plateu. Set to 0 to turn off
+warmup_pool_size = 2 # Only matters if warmup2raining is active
 
 [context]
 ratio = 0.3333333333333333
@@ -18,8 +20,8 @@ mode = "random"  # "random" or "fixed"
 inference_size = 8192  # Number of events saved as the portable inference context
 
 [model]
-representation_dim = 32
-hidden_dim = 128
+representation_dim = 128
+hidden_dim = 512
 dropout = 0.10
 
 [optimizer]

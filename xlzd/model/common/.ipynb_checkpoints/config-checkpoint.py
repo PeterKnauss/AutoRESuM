@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Optional, Sequence
 
 EVENT_ID_COLUMN = "global_event_id"
-EXPECTED_COLUMNS: tuple[str, ...] = ("E0", "sx", "sy", "sz", "ETPC", "x", "y", "z")
+EXPECTED_COLUMNS: tuple[str, ...] = ("sx", "sy", "sz", "ETPC", "x", "y", "z")
 
 DEFAULT_FILE_STEMS: tuple[str, ...] = (
     "CathodeGrid_2447keVgamma_ROI1sigma_SScut_vetoapplied",
@@ -20,7 +20,7 @@ DEFAULT_FILE_STEMS: tuple[str, ...] = (
 )
 
 
-@dataclass(slots=True)
+@dataclass
 class FileLoadConfig:
     """File discovery and parsing options."""
 
@@ -39,7 +39,7 @@ class FileLoadConfig:
             raise ValueError("max_rows_per_file must be positive when provided.")
 
 
-@dataclass(slots=True)
+@dataclass
 class SplitConfig:
     """Disjoint raw pool proportion settings."""
 
@@ -57,7 +57,7 @@ class SplitConfig:
             raise ValueError("lf_pool_fraction + hf_pool_fraction must be smaller than 1.0.")
 
 
-@dataclass(slots=True)
+@dataclass
 class ThetaSamplingConfig:
     """Centered-theta sampling bounds and geometric constraints."""
 
@@ -80,7 +80,7 @@ class ThetaSamplingConfig:
             raise ValueError("r_lower must be smaller than r_upper.")
 
 
-@dataclass(slots=True)
+@dataclass
 class SamplingConfig:
     """LF/HF/validation block settings."""
 
@@ -98,7 +98,7 @@ class SamplingConfig:
             raise ValueError("validation_block_size must be positive when provided.")
 
 
-@dataclass(slots=True)
+@dataclass
 class OutputConfig:
     """Output file and serialization options."""
 
@@ -111,7 +111,7 @@ class OutputConfig:
             raise ValueError("output_format must be either 'csv' or 'parquet'.")
 
 
-@dataclass(slots=True)
+@dataclass
 class PipelineConfig:
     """Top-level configuration for the end-to-end pipeline."""
 

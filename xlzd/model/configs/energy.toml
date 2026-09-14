@@ -1,32 +1,37 @@
 [data]
-input_dir = "../data/train_data"
+input_dir = "../data/train_data_energy"
 manifest = "file_manifest.csv"
 output_dir = "../outputs/energy"
 output_format = "csv"
-# max_rows_per_file = 100000  # Optional. Leave this line out to read every event.
+# max_rows_per_file = 100000  # Optional. Leave absent to read every row.
 
 [energy]
-inner_fraction = 0.10
+# Inner detector is defined as this fraction of the full detector volume.
+inner_fraction = 0.8
+
 n_energy_bins = 100
 energy_min = 0.0
-energy_max = 2447.0
+energy_max = 2.4471
 energy_column = "ETPC"
+energy_unit = "MeV"
 
-target_energy = 2447.0
-target_half_width = 100.0
+# The MF-GP scalar is the probability summed over this energy window.
+target_energy = 2.447
+target_half_width = 0.10
 
 [split]
 validation_fraction = 0.40
 random_seed = 42
 
 [blocks]
-lf_block_size = 2000
-hf_block_size = 10000
-# validation_block_size = 100000  # Leave absent to use hf_block_size for validation.
+lf_block_size = 20000
+hf_block_size = 100000
+# validation_block_size = 10000  # Leave absent to use hf_block_size.
+progress = true
 
 [provider]
-files_per_batch_train = 32
-files_per_batch_validation = 16
+files_per_batch_train = 50
+files_per_batch_validation = 50
 cache_training_files = true
 
 [loss]

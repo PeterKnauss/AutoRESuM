@@ -19,7 +19,7 @@ from .io_utils import save_dataframe
 from .theta import ThetaRegion, infer_theta_bounds, sample_theta_region, theta_mask
 
 
-@dataclass(slots=True)
+@dataclass
 class PoolSplitResult:
     """Disjoint raw event pools for LF/HF training and HF validation."""
 
@@ -28,7 +28,7 @@ class PoolSplitResult:
     validation_pool: pd.DataFrame
 
 
-@dataclass(slots=True)
+@dataclass
 class BlockSet:
     """Near-equal-size blocks created from one raw pool."""
 

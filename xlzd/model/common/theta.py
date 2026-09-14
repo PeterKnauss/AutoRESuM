@@ -13,7 +13,7 @@ Z_FROM_CENTER_COLUMN = "z_from_center"
 INITIAL_Z_FROM_CENTER_COLUMN = "s_z_from_center"
 
 
-@dataclass(slots=True)
+@dataclass
 class ThetaRegion:
     """Centered theta region parameterized by radial and axial extents."""
 
@@ -30,7 +30,7 @@ class ThetaRegion:
         return asdict(self)
 
 
-@dataclass(slots=True)
+@dataclass
 class ThetaBounds:
     """Sampling bounds for centered theta regions."""
 

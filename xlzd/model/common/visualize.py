@@ -10,6 +10,7 @@ implement shell boundaries or shell membership.
 Current plotting functionality:
     - shell histograms
     - CNP predicted-vs-true shell occupancy
+    - CNP predicted-vs-true energy distribution
     - input shell occupancy with exponential fit
     - interactive 3D source/end-point visualization
 """
@@ -216,23 +217,11 @@ def plot_cnp_pred_shell_occupancy(
     mfgp_path: str | Path,
     outpath: str | Path | None = None,
 ) -> tuple[plt.Figure, list[plt.Axes]]:
-    """
-    Plot shell occupancy using the aggregated prediction CSV.
-
-    Required columns:
-        shell_index
-        y_cnp
-        y_raw
-        n_samples
-
-    Panels:
-        1. True shell occupancy
-        2. Summed predicted shell probabilities
-        3. Fractional difference: (predicted - true) / true
-    """
+    """Plot true, predicted, and percent-difference shell distributions."""
     mfgp_path = Path(mfgp_path)
     if not mfgp_path.exists():
         raise FileNotFoundError(f"Prediction CSV does not exist: {mfgp_path}")
+
     prob_data = pd.read_csv(mfgp_path)
     required_columns = {
         "shell_index",
@@ -240,117 +229,94 @@ def plot_cnp_pred_shell_occupancy(
         "y_raw",
         "n_samples",
     }
-
     missing_columns = required_columns - set(prob_data.columns)
     if missing_columns:
         raise ValueError(f"Prediction CSV is missing required columns: {sorted(missing_columns)}")
     if prob_data.empty:
         raise ValueError(f"Prediction CSV contains no rows: {mfgp_path}")
+
     for column in required_columns:
         prob_data[column] = pd.to_numeric(prob_data[column], errors="coerce")
-    if prob_data[list(required_columns)].isna().any().any():
-        bad_columns = [
-            column
-            for column in required_columns
-            if prob_data[column].isna().any()
-        ]
-        raise ValueError(f"Prediction CSV contains missing or non-numeric values in: {sorted(bad_columns)}")
 
+    bad_columns = [column for column in required_columns if prob_data[column].isna().any()]
+    if bad_columns:
+        raise ValueError(f"Prediction CSV contains missing or non-numeric values in: {sorted(bad_columns)}")
     if (prob_data["n_samples"] < 0).any():
         raise ValueError("Prediction CSV contains negative n_samples values")
     if (prob_data["shell_index"] < 1).any():
         raise ValueError("shell_index must use one-based shell numbering starting at 1")
 
-    # y_cnp and y_raw are group means. Multiplying by n_samples restores
-    # the expected count contribution from each group.
     prob_data["predicted_count"] = prob_data["y_cnp"] * prob_data["n_samples"]
     prob_data["true_count"] = prob_data["y_raw"] * prob_data["n_samples"]
+
     shell_totals = (
-        prob_data
-        .groupby("shell_index", as_index=True)
+        prob_data.groupby("shell_index", as_index=True)
         .agg(
             predicted_count=("predicted_count", "sum"),
             true_count=("true_count", "sum"),
-        ).sort_index())
+        )
+        .sort_index()
+    )
 
     shell_end = int(shell_totals.index.max())
     shell_numbers = np.arange(1, shell_end + 1, dtype=np.int32)
     shell_totals = shell_totals.reindex(shell_numbers, fill_value=0.0)
+
     predicted_counts = shell_totals["predicted_count"].to_numpy(dtype=float)
     true_counts = shell_totals["true_count"].to_numpy(dtype=float)
-
-    # Avoid inf/nan for shells with no true events.
-    count_difference = np.divide(
+    percent_difference = 100.0 * np.divide(
         predicted_counts - true_counts,
         true_counts,
         out=np.full_like(true_counts, np.nan, dtype=float),
         where=true_counts != 0,
     )
 
-    predicted_total = float(predicted_counts.sum())
-    true_total = float(true_counts.sum())
-    total_difference = predicted_total - true_total
-    print(f"Predicted minus truth total: {total_difference:,.2f}")
-    fig, (ax_truth, ax_predicted, ax_difference,) = plt.subplots(3, 1, figsize=(12, 11), sharex=True)
+    print(f"Predicted minus truth total: {predicted_counts.sum() - true_counts.sum():,.2f}")
 
-    positive_values = np.concatenate([true_counts[true_counts > 0], predicted_counts[predicted_counts > 0]])
+    fig, (ax_truth, ax_predicted, ax_difference) = plt.subplots(
+        3,
+        1,
+        figsize=(12, 11),
+        sharex=True,
+    )
+
+    positive_values = np.concatenate([
+        true_counts[true_counts > 0],
+        predicted_counts[predicted_counts > 0],
+    ])
     max_val = float(positive_values.max()) if len(positive_values) else 1.0
 
-    # True shell occupancy
-    ax_truth.bar(
-        shell_numbers,
-        true_counts,
-        edgecolor="black",
-    )
+    ax_truth.bar(shell_numbers, true_counts, edgecolor="black")
     ax_truth.set_title("True Shell Distribution")
     ax_truth.set_ylabel("Event Count")
     ax_truth.set_yscale("log")
     ax_truth.set_ylim(1, max(1.0, max_val))
-    ax_truth.set_axisbelow(True)
-    ax_truth.grid(True, which="major", alpha=0.3)
 
-    # Summed predicted shell probabilities
-    ax_predicted.bar(
-        shell_numbers,
-        predicted_counts,
-        edgecolor="black",
-    )
+    ax_predicted.bar(shell_numbers, predicted_counts, edgecolor="black")
     ax_predicted.set_title("Summed Predicted Shell Probabilities")
     ax_predicted.set_ylabel("Expected Count")
     ax_predicted.set_yscale("log")
     ax_predicted.set_ylim(1, max(1.0, max_val))
-    ax_predicted.set_axisbelow(True)
-    ax_predicted.grid(True, which="major", alpha=0.3)
 
-    # Fractional difference between prediction and truth
-    ax_difference.bar(
-        shell_numbers,
-        count_difference,
-        edgecolor="black",
-    )
-    ax_difference.set_title("Occupancy Difference: Predicted - True")
+    ax_difference.bar(shell_numbers, percent_difference, edgecolor="black")
+    ax_difference.axhline(0.0, linewidth=1.0)
+    ax_difference.set_title("Shell Difference: Predicted - True")
     ax_difference.set_xlabel("Shell Number")
-    ax_difference.set_ylabel("Fractional Difference")
-    ax_difference.set_axisbelow(True)
-    ax_difference.grid(True, which="major", alpha=0.3)
+    ax_difference.set_ylabel("Percent Difference (%)")
 
-    axes = [
-        ax_truth,
-        ax_predicted,
-        ax_difference,
-    ]
-
+    axes = [ax_truth, ax_predicted, ax_difference]
     for ax in axes:
         ax.set_xlim(0.5, shell_end + 0.5)
+        ax.grid(True, which="major", alpha=0.3)
+        ax.set_axisbelow(True)
+
     fig.suptitle("CNP Predicted vs True Shell Occupancy", fontsize=14)
     fig.tight_layout()
+
     if outpath is not None:
         outpath = Path(outpath)
         outpath.parent.mkdir(parents=True, exist_ok=True)
-        fig.savefig(
-            outpath,
-            dpi=200,
-            bbox_inches="tight")
+        fig.savefig(outpath, dpi=200, bbox_inches="tight")
 
     return fig, axes
 
@@ -497,6 +463,135 @@ def plot_input_shell_occupancy(
         bbox_inches="tight",
     )
     plt.close(fig)
+
+def plot_cnp_energy_distribution(
+    prediction_path: str | Path,
+    outpath: str | Path | None = None,
+    *,
+    fidelity: int | None = None,
+    iteration: int | None = 0,
+) -> tuple[plt.Figure, list[plt.Axes]]:
+    """Plot true, predicted, and percent-difference energy distributions."""
+    prediction_path = Path(prediction_path)
+    if not prediction_path.exists():
+        raise FileNotFoundError(f"CNP prediction CSV does not exist: {prediction_path}")
+
+    prob_data = pd.read_csv(prediction_path)
+    required_columns = {
+        "energy_bin",
+        "energy_low",
+        "energy_high",
+        "energy_center",
+        "y_cnp",
+        "y_raw",
+        "n_samples",
+    }
+    missing_columns = required_columns - set(prob_data.columns)
+    if missing_columns:
+        raise ValueError(f"Prediction CSV is missing required columns: {sorted(missing_columns)}")
+
+    if iteration is not None:
+        if "iteration" not in prob_data.columns:
+            raise ValueError("Prediction CSV has no iteration column")
+        prob_data = prob_data[prob_data["iteration"].astype(int) == int(iteration)].copy()
+
+    if fidelity is not None:
+        if "fidelity" not in prob_data.columns:
+            raise ValueError("Prediction CSV has no fidelity column")
+        prob_data = prob_data[prob_data["fidelity"].astype(int) == int(fidelity)].copy()
+
+    if prob_data.empty:
+        raise ValueError("Prediction CSV contains no rows after filtering")
+
+    for column in required_columns:
+        prob_data[column] = pd.to_numeric(prob_data[column], errors="coerce")
+
+    bad_columns = [column for column in required_columns if prob_data[column].isna().any()]
+    if bad_columns:
+        raise ValueError(f"Prediction CSV contains missing or non-numeric values in: {sorted(bad_columns)}")
+    if (prob_data["n_samples"] < 0).any():
+        raise ValueError("Prediction CSV contains negative n_samples values")
+    if (prob_data["energy_bin"] < 0).any():
+        raise ValueError("energy_bin must use zero-based non-negative numbering")
+
+    prob_data["predicted_count"] = prob_data["y_cnp"] * prob_data["n_samples"]
+    prob_data["true_count"] = prob_data["y_raw"] * prob_data["n_samples"]
+
+    energy_totals = (
+        prob_data.groupby("energy_bin", as_index=False, sort=True)
+        .agg(
+            energy_low=("energy_low", "first"),
+            energy_high=("energy_high", "first"),
+            energy_center=("energy_center", "first"),
+            predicted_count=("predicted_count", "sum"),
+            true_count=("true_count", "sum"),
+        )
+        .sort_values("energy_bin", kind="mergesort")
+        .reset_index(drop=True)
+    )
+
+    energy = energy_totals["energy_center"].to_numpy(dtype=float)
+    widths = (energy_totals["energy_high"] - energy_totals["energy_low"]).to_numpy(dtype=float)
+    predicted_counts = energy_totals["predicted_count"].to_numpy(dtype=float)
+    true_counts = energy_totals["true_count"].to_numpy(dtype=float)
+    percent_difference = 100.0 * np.divide(
+        predicted_counts - true_counts,
+        true_counts,
+        out=np.full_like(true_counts, np.nan, dtype=float),
+        where=true_counts != 0,
+    )
+
+    print(f"Predicted minus truth total: {predicted_counts.sum() - true_counts.sum():,.2f}")
+
+    fig, (ax_truth, ax_predicted, ax_difference) = plt.subplots(
+        3,
+        1,
+        figsize=(12, 11),
+        sharex=True,
+    )
+
+    positive_values = np.concatenate([
+        true_counts[true_counts > 0],
+        predicted_counts[predicted_counts > 0],
+    ])
+    max_val = float(positive_values.max()) if len(positive_values) else 1.0
+
+    ax_truth.bar(energy, true_counts, width=widths, edgecolor="black")
+    ax_truth.set_title("True Energy Distribution")
+    ax_truth.set_ylabel("Event Count")
+    ax_truth.set_yscale("log")
+    ax_truth.set_ylim(1, max(1.0, max_val))
+
+    ax_predicted.bar(energy, predicted_counts, width=widths, edgecolor="black")
+    ax_predicted.set_title("Summed Predicted Energy Probabilities")
+    ax_predicted.set_ylabel("Expected Count")
+    ax_predicted.set_yscale("log")
+    ax_predicted.set_ylim(1, max(1.0, max_val))
+
+    ax_difference.bar(energy, percent_difference, width=widths, edgecolor="black")
+    ax_difference.axhline(0.0, linewidth=1.0)
+    ax_difference.set_title("Energy Difference: Predicted - True")
+    ax_difference.set_xlabel("Deposited Energy")
+    ax_difference.set_ylabel("Percent Difference (%)")
+
+    axes = [ax_truth, ax_predicted, ax_difference]
+    energy_min = float(energy_totals["energy_low"].min())
+    energy_max = float(energy_totals["energy_high"].max())
+
+    for ax in axes:
+        ax.set_xlim(energy_min, energy_max)
+        ax.grid(True, which="major", alpha=0.3)
+        ax.set_axisbelow(True)
+
+    fig.suptitle("CNP Predicted vs True Inner-Detector Energy Distribution", fontsize=14)
+    fig.tight_layout()
+
+    if outpath is not None:
+        outpath = Path(outpath)
+        outpath.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(outpath, dpi=200, bbox_inches="tight")
+
+    return fig, axes
 
 # -----------------------------------------------------------------------------
 # MFGP Plots

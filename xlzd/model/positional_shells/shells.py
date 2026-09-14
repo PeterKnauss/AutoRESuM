@@ -61,7 +61,7 @@ class HFValidationSplitConfig:
         if not 0.0 < self.validation_fraction < 1.0:
             raise ValueError(f"Validation Fraction must be between 0 and 1, got {self.validation_fraction}")
 
-@dataclass(slots=True)
+@dataclass
 class ShellConfig:
     """Top level config that houses all data about shell distributions"""
     R_max: float | None = None
@@ -105,7 +105,7 @@ class PreparationResult:
     shell_table_path: Path
     manifest_path: Path
 
-@dataclass(slots=True)
+@dataclass
 class ShellEventBlock:
     features: np.ndarray
     truth_shell: np.ndarray
@@ -660,7 +660,7 @@ def write_h5_all_class_blocks(
 
     return pd.DataFrame.from_records(records)
 
-def prepare_shell_cnp_data(config: PreparationConfig, *, manifest_name: str = MANIFEST_NAME) -> PreparationResult:
+def prepare_shell_cnp_data(config: PreparationConfig, *, manifest_name: str = MANIFEST_NAME, verbose: bool = False) -> PreparationResult:
     """Run the existing raw-event -> shell-labelled HDF5 preparation pipeline."""
     config.validate()
     validation_fraction = config.split.validation_fraction
@@ -840,10 +840,13 @@ def prepare_shell_cnp_data(config: PreparationConfig, *, manifest_name: str = MA
         finish_stage(stage_start, f"{len(block_manifest)} {label} blocks written")
 
     stage_start = log_stage("Writing pool tables and manifests")
-    save_dataframe(all_events, output_dir / "processed_all_events", output_format)
-    save_dataframe(lf_training_pool, output_dir / "lf_training_pool", output_format)
-    save_dataframe(hf_training_pool, output_dir / "hf_training_pool", output_format)
-    save_dataframe(hf_validation_pool, output_dir / "hf_validation_pool", output_format)
+    if verbose:
+        save_dataframe(all_events, output_dir / "processed_all_events", output_format)
+        save_dataframe(lf_training_pool, output_dir / "lf_training_pool", output_format)
+        save_dataframe(hf_training_pool, output_dir / "hf_training_pool", output_format)
+        save_dataframe(hf_validation_pool, output_dir / "hf_validation_pool", output_format)
+    else:
+        print(f"Verbose mode off. Skipping writing of perpared events and training pools")
 
     if shell_table_parts:
         shell_table_by_theta = pd.concat(shell_table_parts, ignore_index=True, sort=False)
@@ -902,9 +905,9 @@ def prepare_shell_cnp_data(config: PreparationConfig, *, manifest_name: str = MA
 # CNP
 # -----------------------------------------------------------------------------
 
-Batch = tuple[np.ndarray, np.ndarray]
-BatchProvider = Callable[[int], Batch]
-EpochProvider = Callable[[int], Iterable[Batch]]
+#Batch = tuple[np.ndarray, np.ndarray]
+#BatchProvider = Callable[[int], Batch]
+#EpochProvider = Callable[[int], Iterable[Batch]]
 
 @dataclass(frozen=True)
 class ShellPredictionResults:
@@ -1295,7 +1298,7 @@ def build_shell_cnp_providers(
 # MF-GP
 # -----------------------------------------------------------------------------
 
-@dataclass(slots=True)
+@dataclass
 class ShellMFGPValidationData:
     """Shell-specific held-out data converted to generic MF-GP validation inputs."""
 
