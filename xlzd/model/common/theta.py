@@ -7,8 +7,6 @@ from dataclasses import asdict, dataclass
 import numpy as np
 import pandas as pd
 
-from .config import ThetaSamplingConfig
-
 Z_FROM_CENTER_COLUMN = "z_from_center"
 INITIAL_Z_FROM_CENTER_COLUMN = "s_z_from_center"
 

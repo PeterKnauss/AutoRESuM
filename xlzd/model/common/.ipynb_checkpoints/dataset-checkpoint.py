@@ -14,9 +14,8 @@ except Exception:  # pragma: no cover - fallback when tqdm is unavailable
     def tqdm(iterable, **_: object):  # type: ignore[misc]
         return iterable
 
-from .config import SamplingConfig, SplitConfig, ThetaSamplingConfig
+from .config import SamplingConfig
 from .io_utils import save_dataframe
-from .theta import ThetaRegion, infer_theta_bounds, sample_theta_region, theta_mask
 
 
 @dataclass

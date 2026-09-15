@@ -13,6 +13,9 @@ from .config import EVENT_ID_COLUMN, EXPECTED_COLUMNS, FileLoadConfig
 
 try:
     from tqdm.auto import tqdm
+except Exception:  # pragma: no cover - fallback when tqdm is unavailable
+    def tqdm(iterable, **_: object):  # type: ignore[misc]
+        return iterable
 
 
 def _try_read_table(path: Path, nrows: Optional[int]) -> pd.DataFrame:
@@ -122,27 +125,6 @@ def load_event_file(path: Path, *, max_rows: Optional[int] = None) -> pd.DataFra
     df["source_component"] = infer_component_name(path)
     df["source_file"] = path.name
     return df
-
-
-def load_event_collection(config: FileLoadConfig) -> LoadedEventCollection:
-    """Load all configured event files and return both grouped and concatenated views."""
-
-    config.validate()
-    files = _discover_files(config)
-    per_component: dict[str, pd.DataFrame] = {}
-
-    iterator = tqdm(files, total=len(files), desc="Loading event files")
-    for path in iterator:
-        component = infer_component_name(path)
-        per_component[component] = load_event_file(path, max_rows=config.max_rows_per_file)
-
-    concatenated = pd.concat(per_component.values(), ignore_index=True, sort=False)
-    return LoadedEventCollection(
-        per_component=per_component,
-        concatenated=concatenated,
-        files_loaded=files,
-    )
-
 
 def save_dataframe(df: pd.DataFrame, path: Path, output_format: str) -> Path:
     """Persist a dataframe as CSV or Parquet and return the written path."""
