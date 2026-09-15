@@ -1083,7 +1083,8 @@ class ShellH5EventPool:
                 raise ValueError(f"{file_path.name}: fidelity has {len(fidelity)} values for {len(target_shell)} events")
             meta["fidelity"] = _validate_fidelity_series(fidelity, context=f"{file_path.name} meta/fidelity",).to_numpy(dtype=np.int32)
 
-            x = np.concatenate([theta, phi], axis=1).astype(np.float32)
+            # x = np.concatenate([theta, phi], axis=1).astype(np.float32)
+            x = cnp.build_cnp_features(theta, phi, r_ref=2200.0, z_ref=2200.0)
 
         result = (x, target_shell, meta)
         if self.cache_files:
@@ -1576,6 +1577,8 @@ def run_shell_cnp_training(shell_config_path: str | Path, cnp_config_path: str |
             "n_shells": n_shells,
             "scale_power": float(shell_cfg.get("scale_power", 1.0 / 3.0)),
         },
+        warmup_steps=int(training_cfg.get("warmup_steps", 0)),
+        warmup_pool_size=int(training_cfg.get("warmup_pool_size", 8)),
     )
 
 def run_shell_cnp_prediction(

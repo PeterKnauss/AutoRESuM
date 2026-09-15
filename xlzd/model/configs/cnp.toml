@@ -1,18 +1,20 @@
 [run]
 version = "cnp_v1"
-output_dir = "../outputs/energy/cnp"
+output_dir = "../outputs/shell/cnp"
 seed = 42
 device = "cuda"  # "auto", "cuda", or "cpu"
 
 [training]
-epochs = 30
+epochs = 5
+use_full_epochs = false # False = Randomly sample batches for # of steps. True = one full pass through data per epoch
 steps_per_epoch = 1000
+monitor_every = 1000
 batch_size = 5000
 # validation_batch_size = 300
-use_full_epochs = true  # false = randomly sampled batches, true = one full pass through data per epoch
-monitor_every = 1000
-warmup_steps = 0 # Number of steps to warmup the model and get it over the marginal plateu. Set to 0 to turn off
-warmup_pool_size = 2 # Only matters if warmup2raining is active
+
+# Warmup stuff
+warmup_steps = 300
+warmup_pool_size = 20
 
 [context]
 ratio = 0.3333333333333333
