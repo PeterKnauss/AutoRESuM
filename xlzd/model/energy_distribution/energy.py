@@ -44,7 +44,6 @@ FIDUCIAL_ENERGY_COLUMN = 'fiducial_energy'
 TOTAL_ENERGY_COLUMN = 'total_deposited_energy'
 THETA_HEADERS = ['detector_R', 'detector_Z']
 PHI_HEADERS = ['s_r', 's_z_from_center']
-MFGP_INPUT_HEADERS = list(THETA_HEADERS)
 MANIFEST_NAME = 'file_manifest.csv'
 
 # -----------------------------------------------------------------------------
@@ -1453,25 +1452,7 @@ def run_energy_mfgp_prediction(
 
 # -----------------------------------------------------------------------------
 # Analysis helpers
-
-def distribution_table(probabilities: np.ndarray, energy_cfg: EnergyConfig) -> pd.DataFrame:
-    """Attach physical bin boundaries to a CNP energy probability vector."""
-    probabilities = np.asarray(probabilities, dtype=float).reshape(-1)
-    if len(probabilities) != energy_cfg.n_energy_bins:
-        raise ValueError(f'Expected {energy_cfg.n_energy_bins} physical-bin probabilities, got {len(probabilities)}')
-    table = build_energy_bin_table(energy_cfg)
-    table['probability'] = probabilities
-    return table
-def energy_roi_efficiency(probabilities: np.ndarray, energy_cfg: EnergyConfig) -> np.ndarray:
-    """Sum a categorical energy distribution inside the configured MF-GP ROI."""
-    probabilities = np.asarray(probabilities, dtype=float)
-    if probabilities.shape[-1] != energy_cfg.n_energy_bins:
-        raise ValueError(f'Expected final dimension {energy_cfg.n_energy_bins}, got {probabilities.shape}')
-    mask = energy_roi_bin_mask(energy_cfg.bin_centers, target_energy=energy_cfg.target_energy, target_half_width=energy_cfg.target_half_width)
-    if not np.any(mask):
-        energy_low, energy_high = energy_cfg.roi_bounds
-        raise ValueError(f'No configured energy bins fall inside ROI [{energy_low:.6g}, {energy_high:.6g}]')
-    return np.sum(probabilities[..., mask], axis=-1)
+# -----------------------------------------------------------------------------
 def aggregate_energy_prediction_distribution(prediction_path: str | Path, *, fidelity: int | None=None, iteration: int=0) -> pd.DataFrame:
     """Combine all detector geometries/files into one event-weighted energy spectrum."""
     prediction_path = Path(prediction_path)
@@ -1511,9 +1492,3 @@ def aggregate_energy_prediction_distribution(prediction_path: str | Path, *, fid
     aggregate['residual'] = aggregate['y_cnp'] - aggregate['y_raw']
     aggregate['absolute_error'] = np.abs(aggregate['residual'])
     return aggregate[group_cols + ['n_samples', 'y_raw', 'y_cnp', 'y_cnp_err', 'residual', 'absolute_error']]
-def expected_fiducial_energy(probabilities: np.ndarray, energy_cfg: EnergyConfig) -> np.ndarray:
-    """Compute expected inner-detector deposited energy from a categorical distribution."""
-    probabilities = np.asarray(probabilities, dtype=float)
-    if probabilities.shape[-1] != energy_cfg.n_energy_bins:
-        raise ValueError(f'Expected final dimension {energy_cfg.n_energy_bins}, got {probabilities.shape}')
-    return np.sum(probabilities * energy_cfg.bin_centers, axis=-1)

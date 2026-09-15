@@ -13,44 +13,6 @@ from .config import EVENT_ID_COLUMN, EXPECTED_COLUMNS, FileLoadConfig
 
 try:
     from tqdm.auto import tqdm
-except Exception:  # pragma: no cover - fallback when tqdm is unavailable
-    def tqdm(iterable, **_: object):  # type: ignore[misc]
-        return iterable
-
-
-@dataclass
-class LoadedEventCollection:
-    """Container holding per-component dataframes and the concatenated table."""
-
-    per_component: dict[str, pd.DataFrame]
-    concatenated: pd.DataFrame
-    files_loaded: list[Path]
-
-
-def _discover_files(config: FileLoadConfig) -> list[Path]:
-    """Find input files from the configured directory and stem list."""
-
-    available = {path.stem: path for path in config.input_dir.glob(config.glob_pattern)}
-    selected: list[Path] = []
-    missing: list[str] = []
-
-    for stem in config.file_stems:
-        path = available.get(stem)
-        if path is None:
-            missing.append(stem)
-            continue
-        selected.append(path)
-
-    if missing:
-        missing_text = ", ".join(missing)
-        raise FileNotFoundError(
-            f"Could not find the following expected files in {config.input_dir}: {missing_text}"
-        )
-
-    if not selected:
-        raise FileNotFoundError(f"No input files were discovered in {config.input_dir}.")
-
-    return selected
 
 
 def _try_read_table(path: Path, nrows: Optional[int]) -> pd.DataFrame:

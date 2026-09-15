@@ -38,48 +38,6 @@ class FileLoadConfig:
         if self.max_rows_per_file is not None and self.max_rows_per_file <= 0:
             raise ValueError("max_rows_per_file must be positive when provided.")
 
-
-@dataclass
-class SplitConfig:
-    """Disjoint raw pool proportion settings."""
-
-    lf_pool_fraction: float = 0.2
-    hf_pool_fraction: float = 0.4
-    random_seed: int = 42
-    stratify_by_component: bool = False
-
-    def validate(self) -> None:
-        if not 0.0 < self.lf_pool_fraction < 1.0:
-            raise ValueError("lf_pool_fraction must be strictly between 0 and 1.")
-        if not 0.0 < self.hf_pool_fraction < 1.0:
-            raise ValueError("hf_pool_fraction must be strictly between 0 and 1.")
-        if self.lf_pool_fraction + self.hf_pool_fraction >= 1.0:
-            raise ValueError("lf_pool_fraction + hf_pool_fraction must be smaller than 1.0.")
-
-
-@dataclass
-class ThetaSamplingConfig:
-    """Centered-theta sampling bounds and geometric constraints."""
-
-    z_lower: Optional[float] = None
-    z_upper: Optional[float] = None
-    r_lower: Optional[float] = None
-    r_upper: Optional[float] = None
-    min_z_width: float = 1.0
-    min_r_width: float = 1.0
-    z_center: Optional[float] = None
-
-    def validate(self) -> None:
-        if self.min_z_width <= 0:
-            raise ValueError("min_z_width must be positive.")
-        if self.min_r_width <= 0:
-            raise ValueError("min_r_width must be positive.")
-        if self.z_lower is not None and self.z_upper is not None and self.z_lower >= self.z_upper:
-            raise ValueError("z_lower must be smaller than z_upper.")
-        if self.r_lower is not None and self.r_upper is not None and self.r_lower >= self.r_upper:
-            raise ValueError("r_lower must be smaller than r_upper.")
-
-
 @dataclass
 class SamplingConfig:
     """LF/HF/validation block settings."""
@@ -97,7 +55,6 @@ class SamplingConfig:
         if self.validation_block_size is not None and self.validation_block_size <= 0:
             raise ValueError("validation_block_size must be positive when provided.")
 
-
 @dataclass
 class OutputConfig:
     """Output file and serialization options."""
@@ -109,21 +66,3 @@ class OutputConfig:
         output_format = self.output_format.lower()
         if output_format not in {"csv", "parquet"}:
             raise ValueError("output_format must be either 'csv' or 'parquet'.")
-
-
-@dataclass
-class PipelineConfig:
-    """Top-level configuration for the end-to-end pipeline."""
-
-    file_load: FileLoadConfig
-    split: SplitConfig
-    theta: ThetaSamplingConfig
-    sampling: SamplingConfig
-    output: OutputConfig
-
-    def validate(self) -> None:
-        self.file_load.validate()
-        self.split.validate()
-        self.theta.validate()
-        self.sampling.validate()
-        self.output.validate()

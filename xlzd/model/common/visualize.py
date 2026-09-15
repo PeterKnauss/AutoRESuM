@@ -6,13 +6,6 @@ This module is intentionally visualization-only.
 Shell definitions and shell assignment are owned by ``position_shells.py``.
 This file may construct a ShellConfig for a plot, but it does not independently
 implement shell boundaries or shell membership.
-
-Current plotting functionality:
-    - shell histograms
-    - CNP predicted-vs-true shell occupancy
-    - CNP predicted-vs-true energy distribution
-    - input shell occupancy with exponential fit
-    - interactive 3D source/end-point visualization
 """
 
 from __future__ import annotations
@@ -24,7 +17,6 @@ from typing import Optional, Sequence
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import plotly.graph_objects as go
 from scipy.optimize import curve_fit
 from matplotlib.colors import LogNorm
 from matplotlib.ticker import FuncFormatter

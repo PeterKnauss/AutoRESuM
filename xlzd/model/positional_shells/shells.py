@@ -905,9 +905,9 @@ def prepare_shell_cnp_data(config: PreparationConfig, *, manifest_name: str = MA
 # CNP
 # -----------------------------------------------------------------------------
 
-#Batch = tuple[np.ndarray, np.ndarray]
-#BatchProvider = Callable[[int], Batch]
-#EpochProvider = Callable[[int], Iterable[Batch]]
+Batch = tuple[np.ndarray, np.ndarray]
+BatchProvider = Callable[[int], Batch]
+EpochProvider = Callable[[int], Iterable[Batch]]
 
 @dataclass(frozen=True)
 class ShellPredictionResults:
