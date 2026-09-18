@@ -1,6 +1,6 @@
 [run]
 version = "cnp_v1"
-output_dir = "../outputs/shell/cnp"
+output_dir = "../outputs/energy/cnp"
 seed = 42
 device = "cuda"  # "auto", "cuda", or "cpu"
 

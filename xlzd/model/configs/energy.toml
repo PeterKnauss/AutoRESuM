@@ -1,5 +1,5 @@
 [data]
-input_dir = "../data/train_data_energy"
+input_dir = "/home/klz/Data/pknauss/XLZD_sim_data/train_data_energy"
 manifest = "file_manifest.csv"
 output_dir = "../outputs/energy"
 output_format = "csv"

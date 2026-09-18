@@ -1,6 +1,6 @@
 [run]
 version = "mfgp_v1"
-output_dir = "../outputs/shell/mfgp"
+output_dir = "../outputs/energy/mfgp"
 random_state = 42
 verbose = true
 
