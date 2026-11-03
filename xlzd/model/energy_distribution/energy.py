@@ -43,7 +43,13 @@ TARGET_COLUMN = 'energy_bin'
 FIDUCIAL_ENERGY_COLUMN = 'fiducial_energy'
 TOTAL_ENERGY_COLUMN = 'total_deposited_energy'
 THETA_HEADERS = ['detector_R', 'detector_Z']
-PHI_HEADERS = ['s_r', 's_z_from_center']
+POSITION_HEADERS = ['s_r', 's_z_from_center']
+DIRECTION_HEADERS = ['dir_r', 'dir_z']
+ENERGY_INPUT_HEADERS = ['E0']
+PHI_HEADERS = [*POSITION_HEADERS, *DIRECTION_HEADERS, *ENERGY_INPUT_HEADERS]
+RAW_DIRECTION_COLUMNS = ['dirX', 'dirY', 'dirZ']
+SIM_INPUT_COLUMNS = [*RAW_DIRECTION_COLUMNS, 'E0', 'weight']  # required in every simulation CSV
+E0_REF = 2.5  # MeV; scale applied to the E0 input so it is O(1)
 MANIFEST_NAME = 'file_manifest.csv'
 
 # -----------------------------------------------------------------------------
@@ -98,6 +104,10 @@ class EnergyConfig:
     def n_classes(self) -> int:
         """Number of physical deposited-energy classes used by the CNP."""
         return int(self.n_energy_bins)
+    @property
+    def phi_headers(self) -> list[str]:
+        """Event-level CNP inputs: source position, source direction, and initial energy."""
+        return list(PHI_HEADERS)
     @property
     def bin_edges(self) -> np.ndarray:
         return np.linspace(float(self.energy_min), float(self.energy_max), int(self.n_energy_bins) + 1, dtype=float)
@@ -402,16 +412,46 @@ def validate_energy_binning(events: pd.DataFrame, energy_cfg: EnergyConfig, *, s
             'an energy-unit mismatch (for example keV settings applied to MeV data). Adjust [energy].energy_min, '
             'energy_max, target_energy, and target_half_width to the same units as the raw energy column.'
         )
+def add_local_direction_features(df: pd.DataFrame) -> pd.DataFrame:
+    """Rotate the lab-frame source direction into the detector's symmetry frame.
+
+    dir_r: component along the source's outward radial direction (negative = pointing inward).
+    dir_z: dirZ with its sign flipped for sources below z_center (negative = toward the midplane).
+    The tangential component is fixed by the unit norm up to sign, so it is not an input.
+    """
+    sx, sy = (df[c].to_numpy(dtype=float) for c in ('sx', 'sy'))
+    dx, dy, dz = (df[c].to_numpy(dtype=float) for c in RAW_DIRECTION_COLUMNS)
+    s_r = np.hypot(sx, sy)
+    on_axis = s_r <= 1e-9
+    radial = np.where(on_axis, np.hypot(dx, dy), (dx * sx + dy * sy) / np.where(on_axis, 1.0, s_r))
+    side = np.where(df['s_z_signed'].to_numpy(dtype=float) < 0.0, -1.0, 1.0)
+    out = df.copy()
+    out['dir_r'] = radial
+    out['dir_z'] = dz * side
+    return out
+def scale_extra_inputs(values: np.ndarray, headers: Sequence[str]) -> np.ndarray:
+    """Scale non-position CNP inputs (direction cosines are already O(1); E0 is divided by E0_REF)."""
+    out = np.asarray(values, dtype=np.float32).copy()
+    for j, name in enumerate(headers):
+        if name == 'E0':
+            out[:, j] /= np.float32(E0_REF)
+    return out
 def build_energy_event_block(*, block_df: pd.DataFrame, energy_cfg: EnergyConfig, feature_columns: Sequence[str]=PHI_HEADERS, keep_event_data: bool=True) -> EnergyEventBlock:
     """Build energy-bin targets for inner-hit events and retain hit-count metadata."""
     required = {EVENT_ID_COLUMN, 'sx', 'sy', 'sz', 'x', 'y', 'z', energy_cfg.energy_column}
+    use_direction = any(c in DIRECTION_HEADERS for c in feature_columns)
+    use_e0 = any(c in ENERGY_INPUT_HEADERS for c in feature_columns)
+    if use_direction:
+        required |= set(RAW_DIRECTION_COLUMNS)
+    if use_e0:
+        required.add('E0')
     missing = required - set(block_df.columns)
     if missing:
-        raise ValueError(f'Block is missing required columns: {sorted(missing)}')
+        raise ValueError(f'Block is missing required columns: {sorted(missing)}. Direction and E0 inputs need CSVs with dirX, dirY, dirZ and E0 columns.')
     work = add_centered_z_coordinate(block_df, float(energy_cfg.z_center))
     if 's_r' not in work.columns:
         work['s_r'] = np.sqrt(np.square(work['sx'].to_numpy(dtype=float)) + np.square(work['sy'].to_numpy(dtype=float)))
-    missing_features = [c for c in feature_columns if c not in work.columns]
+    missing_features = [c for c in feature_columns if c not in work.columns and c not in DIRECTION_HEADERS]
     if missing_features:
         raise ValueError(f'Block is missing required feature columns: {missing_features}')
     inside = inside_fiducial_volume(work, energy_cfg)
@@ -420,6 +460,10 @@ def build_energy_event_block(*, block_df: pd.DataFrame, energy_cfg: EnergyConfig
     source_total_inner_hits = int(np.count_nonzero(inside))
     source_total_hits = int(len(work))
     source_total_outer_hits = source_total_hits - source_total_inner_hits
+    direction_agg = {}
+    if use_direction:
+        work['s_z_signed'] = work['sz'].to_numpy(dtype=float) - float(energy_cfg.z_center)
+        direction_agg = {c: (c, 'first') for c in [*RAW_DIRECTION_COLUMNS, 's_z_signed']}
     grouped = work.groupby(EVENT_ID_COLUMN, sort=False, dropna=False)
     event_df = grouped.agg(
         sx=('sx', 'first'),
@@ -431,11 +475,16 @@ def build_energy_event_block(*, block_df: pd.DataFrame, energy_cfg: EnergyConfig
         total_deposited_energy=(energy_cfg.energy_column, 'sum'),
         n_total_hits=(energy_cfg.energy_column, 'size'),
         n_inner_hits=('_inside_fiducial', 'sum'),
+        **direction_agg,
     ).reset_index()
     event_df['n_outer_hits'] = event_df['n_total_hits'] - event_df['n_inner_hits']
     if 'E0' in work.columns:
         e0 = grouped['E0'].first().reset_index(drop=True)
         event_df['E0'] = e0.to_numpy(dtype=float)
+    if 'weight' in work.columns:
+        event_df['weight'] = grouped['weight'].first().reset_index(drop=True).to_numpy(dtype=float)
+    if use_direction:
+        event_df = add_local_direction_features(event_df)
     event_df['source_total_hits'] = source_total_hits
     event_df['source_total_inner_hits'] = source_total_inner_hits
     event_df['source_total_outer_hits'] = source_total_outer_hits
@@ -576,6 +625,8 @@ def write_h5_all_class_blocks(
         }
         if 'E0' in block_df.columns:
             meta['E0'] = block_df['E0'].to_numpy(dtype=np.float64)
+        if 'weight' in block_df.columns:
+            meta['weight'] = block_df['weight'].to_numpy(dtype=np.float64)
         output_path = output_dir / f'{file_prefix}_block{block_index:04d}_event_classes.h5'
         write_h5_class_block(output_path=output_path, theta=theta, phi=phi, energy_bin=target, theta_headers=theta_headers, phi_headers=phi_headers, meta=meta)
         class_counts = np.bincount(target, minlength=n_energy_bins)
@@ -635,7 +686,7 @@ def prepare_energy_cnp_data(config: PreparationConfig | str | Path, *, manifest_
         print(f'fidelity={fidelity}')
         print('=' * 80)
         stage_start = log_stage(f'Loading {data_path.name}')
-        events = load_event_file(data_path, max_rows=config.file_load.max_rows_per_file)
+        events = load_event_file(data_path, max_rows=config.file_load.max_rows_per_file, extra_columns=SIM_INPUT_COLUMNS)
         energy_cfg = build_energy_config_for_manifest_row(row, config.energy)
         validate_energy_binning(events, energy_cfg=energy_cfg, source_name=data_path.name)
         finish_stage(stage_start, f'Loaded {len(events):,} rows')
@@ -673,7 +724,7 @@ def prepare_energy_cnp_data(config: PreparationConfig | str | Path, *, manifest_
                 'outer_only_events': outer_only_events,
             }
         )
-        prepared_events = assign_energy_bins_for_file(events=events, energy_cfg=energy_cfg, phi_headers=PHI_HEADERS)
+        prepared_events = assign_energy_bins_for_file(events=events, energy_cfg=energy_cfg, phi_headers=energy_cfg.phi_headers)
         prepared_events['source_file'] = source_name
         prepared_events['fidelity'] = fidelity
         prepared_events['detector_R'] = detector_R
@@ -735,7 +786,7 @@ def prepare_energy_cnp_data(config: PreparationConfig | str | Path, *, manifest_
             split_name=split_name,
             file_prefix=file_prefix,
             theta_headers=THETA_HEADERS,
-            phi_headers=PHI_HEADERS,
+            phi_headers=config.energy.phi_headers,
             n_energy_bins=config.energy.n_energy_bins,
         )
         if not block_manifest.empty:
@@ -894,7 +945,7 @@ class EnergyH5EventPool:
             if 'phi_labels' in f:
                 labels = self._decode_labels(np.asarray(f['phi_labels']))
                 if labels != self.phi_headers:
-                    raise ValueError(f'Phi labels mismatch in {file_path.name}')
+                    raise ValueError(f'Phi labels mismatch in {file_path.name}: file has {labels}, expected {self.phi_headers}. Re-run data preparation to regenerate the HDF5 blocks.')
             if 'target_headers' in f:
                 labels = self._decode_labels(np.asarray(f['target_headers']))
                 if labels != [TARGET_COLUMN]:
@@ -908,7 +959,12 @@ class EnergyH5EventPool:
                 raise ValueError(f'{file_path.name}: fidelity has {len(fidelity)} values for {len(target)} events')
             meta['fidelity'] = _validate_fidelity_series(fidelity, context=f'{file_path.name} meta/fidelity').to_numpy(dtype=np.int32)
             # x = np.concatenate([theta, phi], axis=1).astype(np.float32)
-            x = cnp.build_cnp_features(theta, phi, r_ref=2200.0, z_ref=2200.0)
+            n_pos = len(POSITION_HEADERS)
+            if self.phi_headers[:n_pos] != POSITION_HEADERS:
+                raise ValueError(f'phi_headers must start with {POSITION_HEADERS}, got {self.phi_headers}')
+            x = cnp.build_cnp_features(theta, phi[:, :n_pos], r_ref=2200.0, z_ref=2200.0)
+            if phi.shape[1] > n_pos:
+                x = np.concatenate([x, scale_extra_inputs(phi[:, n_pos:], self.phi_headers[n_pos:])], axis=1).astype(np.float32)
         result = (x, target, meta)
         if self.cache_files:
             self._cache[file_path] = result
@@ -1212,6 +1268,7 @@ def run_energy_cnp_training(energy_config_path: str | Path, cnp_config_path: str
     providers = build_energy_cnp_providers(
         prepared_dir=prepared_dir,
         n_energy_bins=n_bins,
+        phi_headers=bins_for_names.phi_headers,
         files_per_batch_train=int(provider_cfg.get('files_per_batch_train', 32)),
         files_per_batch_validation=(
             None
@@ -1259,7 +1316,7 @@ def run_energy_cnp_training(energy_config_path: str | Path, cnp_config_path: str
         monitor_every=int(training_cfg.get('monitor_every', 1000)),
         seed=int(run_cfg.get('seed', 42)),
         device=device,
-        input_names=[*THETA_HEADERS, *PHI_HEADERS],
+        input_names=[*THETA_HEADERS, *bins_for_names.phi_headers],
         class_names=class_names,
         warmup_steps=int(training_cfg.get('warmup_steps', 0)),
         warmup_pool_size=int(training_cfg.get('warmup_pool_size', 8)),
@@ -1274,6 +1331,8 @@ def run_energy_cnp_training(energy_config_path: str | Path, cnp_config_path: str
             'energy_unit': bins_for_names.energy_unit,
             'target_energy': float(bins_for_names.target_energy),
             'target_half_width': float(bins_for_names.target_half_width),
+            'phi_headers': list(bins_for_names.phi_headers),
+            'e0_ref': float(E0_REF),
         },
     )
 def run_energy_cnp_prediction(
@@ -1309,7 +1368,7 @@ def run_energy_cnp_prediction(
         pool_dir = prepared_dir / 'validation'
     else:
         raise ValueError("split must be either 'training' or 'validation'")
-    pool = EnergyH5EventPool(pool_dir, theta_headers=THETA_HEADERS, phi_headers=PHI_HEADERS, n_energy_bins=n_bins, seed=int(run_cfg.get('seed', 42)), cache_files=False)
+    pool = EnergyH5EventPool(pool_dir, theta_headers=THETA_HEADERS, phi_headers=bin_cfg.phi_headers, n_energy_bins=n_bins, seed=int(run_cfg.get('seed', 42)), cache_files=False)
     cnp_output_dir = Path(run_cfg.get('output_dir', 'cnp_outputs'))
     cnp_output_dir.mkdir(parents=True, exist_ok=True)
     version = str(run_cfg.get('version', 'default'))
@@ -1350,6 +1409,7 @@ def run_energy_cnp_prediction(
         detector_Z = _prediction_meta_array(meta, 'detector_Z', n_events, file_path=file_path).astype(float)
         detector_z_center = _prediction_meta_array(meta, 'detector_z_center', n_events, file_path=file_path).astype(float)
         inner_fraction = _prediction_meta_array(meta, 'inner_fraction', n_events, file_path=file_path).astype(float)
+        event_weight = _prediction_meta_array(meta, 'weight', n_events, file_path=file_path).astype(float) if 'weight' in meta else np.ones(n_events)
         group_data = pd.DataFrame(
             {
                 'split_name': split_name,
@@ -1368,15 +1428,18 @@ def run_energy_cnp_prediction(
             if group_key not in accumulators:
                 accumulators[group_key] = {
                     'n_samples': 0,
+                    'weight_sum': 0.0,
                     'probability_sum': np.zeros(n_classes, dtype=np.float64),
                     'uncertainty_sq_sum': np.zeros(n_classes, dtype=np.float64),
                     'truth_count': np.zeros(n_classes, dtype=np.float64),
                 }
             state = accumulators[group_key]
+            w = event_weight[indices]
             state['n_samples'] += len(indices)
-            state['probability_sum'] += probabilities[indices].sum(axis=0)
-            state['uncertainty_sq_sum'] += np.square(uncertainties[indices]).sum(axis=0)
-            state['truth_count'] += np.bincount(true_bin[indices], minlength=n_classes)
+            state['weight_sum'] += float(w.sum())
+            state['probability_sum'] += (w[:, None] * probabilities[indices]).sum(axis=0)
+            state['uncertainty_sq_sum'] += np.square(w[:, None] * uncertainties[indices]).sum(axis=0)
+            state['truth_count'] += np.bincount(true_bin[indices], weights=w, minlength=n_classes)
         total_events += n_events
     rows: list[dict] = []
     for group_key, state in accumulators.items():
@@ -1384,9 +1447,10 @@ def run_energy_cnp_prediction(
         n_samples = int(state['n_samples'])
         if n_samples <= 0:
             continue
-        y_cnp_all = state['probability_sum'] / n_samples
-        y_cnp_err_all = np.sqrt(state['uncertainty_sq_sum']) / n_samples
-        y_raw_all = state['truth_count'] / n_samples
+        weight_sum = float(state['weight_sum'])
+        y_cnp_all = state['probability_sum'] / weight_sum
+        y_cnp_err_all = np.sqrt(state['uncertainty_sq_sum']) / weight_sum
+        y_raw_all = state['truth_count'] / weight_sum
         for energy_bin in range(n_bins):
             bin_info = bin_table.loc[energy_bin]
             rows.append(

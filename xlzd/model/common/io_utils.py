@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
 import numpy as np
 import pandas as pd
@@ -41,8 +41,12 @@ def _try_read_table(path: Path, nrows: Optional[int]) -> pd.DataFrame:
     raise ValueError(f"Unable to parse tabular file {path}.\nTried:\n{joined_errors}")
 
 
-def _normalize_columns(df: pd.DataFrame, path: Path) -> pd.DataFrame:
-    """Normalize column names while preserving the leading global event id column."""
+def _normalize_columns(df: pd.DataFrame, path: Path, extra_columns: Sequence[str] = ()) -> pd.DataFrame:
+    """Normalize column names while preserving the leading global event id column.
+
+    ``extra_columns`` are additional numeric columns the caller requires (e.g. simulation E0/direction);
+    they are kept and validated exactly like EXPECTED_COLUMNS.
+    """
 
     normalized = df.copy()
     normalized.columns = [str(column).strip() for column in normalized.columns]
@@ -61,8 +65,9 @@ def _normalize_columns(df: pd.DataFrame, path: Path) -> pd.DataFrame:
     }
     normalized = normalized.rename(columns=rename_map)
 
-    expected_with_id = [EVENT_ID_COLUMN, *EXPECTED_COLUMNS]
-    expected_set = set(EXPECTED_COLUMNS)
+    value_columns = [*EXPECTED_COLUMNS, *(c for c in extra_columns if c not in EXPECTED_COLUMNS)]
+    expected_with_id = [EVENT_ID_COLUMN, *value_columns]
+    expected_set = set(value_columns)
     current_set = set(normalized.columns)
 
     if set(expected_with_id).issubset(current_set):
@@ -72,21 +77,22 @@ def _normalize_columns(df: pd.DataFrame, path: Path) -> pd.DataFrame:
         normalized = normalized.loc[:, expected_with_id]
     elif normalized.shape[1] == len(expected_with_id):
         normalized.columns = expected_with_id
-    elif normalized.shape[1] == len(EXPECTED_COLUMNS):
-        normalized.columns = list(EXPECTED_COLUMNS)
+    elif normalized.shape[1] == len(value_columns):
+        normalized.columns = list(value_columns)
         normalized.insert(0, EVENT_ID_COLUMN, np.arange(len(normalized), dtype=np.int64))
         normalized = normalized.loc[:, expected_with_id]
     else:
+        missing = [c for c in expected_with_id if c not in current_set]
         raise ValueError(
             f"{path} could not be mapped onto the expected event schema. "
-            f"Observed columns: {list(normalized.columns)}"
+            f"Missing columns: {missing}. Observed columns: {list(normalized.columns)}"
         )
 
     normalized[EVENT_ID_COLUMN] = pd.to_numeric(normalized[EVENT_ID_COLUMN], errors="coerce")
-    for column in EXPECTED_COLUMNS:
+    for column in value_columns:
         normalized[column] = pd.to_numeric(normalized[column], errors="coerce")
 
-    required_columns = [EVENT_ID_COLUMN, *EXPECTED_COLUMNS]
+    required_columns = [EVENT_ID_COLUMN, *value_columns]
     invalid_mask = normalized[required_columns].isna().any(axis=1)
     invalid_count = int(invalid_mask.sum())
     if invalid_count:
@@ -115,11 +121,14 @@ def infer_component_name(path: Path) -> str:
     return stem
 
 
-def load_event_file(path: Path, *, max_rows: Optional[int] = None) -> pd.DataFrame:
-    """Load a single event file and append metadata columns."""
+def load_event_file(path: Path, *, max_rows: Optional[int] = None, extra_columns: Sequence[str] = ()) -> pd.DataFrame:
+    """Load a single event file and append metadata columns.
+
+    ``extra_columns`` are required in addition to EXPECTED_COLUMNS and are kept in the result.
+    """
 
     raw = _try_read_table(path, nrows=max_rows)
-    df = _normalize_columns(raw, path)
+    df = _normalize_columns(raw, path, extra_columns)
     df["r"] = np.sqrt(df["x"].to_numpy() ** 2 + df["y"].to_numpy() ** 2)
     df["s_r"] = np.sqrt(df["sx"].to_numpy() ** 2 + df["sy"].to_numpy() ** 2)
     df["source_component"] = infer_component_name(path)

@@ -1,5 +1,5 @@
 [data]
-input_dir = "/home/klz/Data/pknauss/XLZD_sim_data/train_data_energy"
+input_dir = "/home/klz/Data/pknauss/XLZD_sim_data/train_data"
 manifest = "file_manifest.csv"
 output_dir = "../outputs/energy"
 output_format = "csv"
@@ -11,7 +11,7 @@ inner_fraction = 0.8
 
 n_energy_bins = 100
 energy_min = 0.0
-energy_max = 2.4471
+energy_max = 3.5
 energy_column = "ETPC"
 energy_unit = "MeV"
 
