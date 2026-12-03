@@ -1,9 +1,9 @@
 [data]
-input_dir = "../data/train_data"
+input_dir = "/home/pknauss/XLZD/data/BandDistributionData/train_data"
 manifest = "file_manifest.csv"
 output_dir = "../outputs/shell"
 output_format = "csv"
-# max_rows_per_file = 100000  # Optional. Leave this line out to read every event.
+# max_rows_per_file = 750000  # Optional. Leave this line out to read every event.
 
 [shell]
 n_shells = 100
@@ -15,8 +15,8 @@ validation_fraction = 0.40
 random_seed = 42
 
 [blocks]
-lf_block_size = 2000
-hf_block_size = 10000
+lf_block_size = 20000
+hf_block_size = 100000
 # validation_block_size = 100000  # Leave absent to use hf_block_size for validation.
 
 [provider]

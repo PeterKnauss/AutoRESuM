@@ -15,7 +15,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from tqdm.auto import tqdm
 
-CNP_CHECKPOINT_FORMAT = "generic_categorical_cnp_v1"
+CNP_CHECKPOINT_FORMAT = "generic_categorical_cnp_v2"
 
 # -----------------------------------------------------------------------------
 # Dataclasses
@@ -96,7 +96,7 @@ def target_distribution(y: torch.Tensor, n_classes: int) -> torch.Tensor:
     # If soft target, confirm right shape (N, n_classes)
     if y.ndim != 2 or y.shape[1] != n_classes:
         raise ValueError(f"Soft targets must have shape (N, {n_classes}); got {tuple(y.shape)}")
-    
+
     # Convert soft labels
     dist = y.float()
     if not torch.isfinite(dist).all():
@@ -120,15 +120,87 @@ def default_classification_loss(logits: torch.Tensor, target: torch.Tensor) -> t
     return -(dist*log_probs).sum(dim=-1).mean()
 
 # -----------------------------------------------------------------------------
+# Feature engineering (energy pipeline: detector_R/detector_Z/s_r/s_z_from_center)
+# -----------------------------------------------------------------------------
+def build_cnp_features(
+    theta: np.ndarray,
+    phi: np.ndarray,
+    *,
+    r_ref: float = 2000.0,
+    z_ref: float = 2000.0,
+) -> np.ndarray:
+    """Build a well-scaled x for the CNP from raw detector geometry + event position.
+
+    theta: (N, 2) array of [detector_R, detector_Z] (raw, physical units,
+        constant per detector geometry).
+    phi: (N, 2) array of [s_r, s_z_from_center] (raw, physical units,
+        per-event position).
+
+    Returns (N, 4) float32 array:
+        [detector_R / r_ref, detector_Z / z_ref, s_r / detector_R, s_z_from_center / detector_Z]
+
+    detector_R/detector_Z are divided by a fixed design-space reference
+    (r_ref/z_ref) rather than standardized from the training data, since
+    MF-GP intentionally samples detector geometries across a wide range that
+    can extend beyond whatever's in the current training pool -- pick
+    r_ref/z_ref generously above the largest geometry you expect to explore.
+    s_r/s_z_from_center are divided by that *same event's* detector_R/
+    detector_Z, turning raw position into a fractional position (how far
+    towards the wall/end-cap this event sits) that's already O(1) and
+    naturally comparable across different detector sizes; note this ratio
+    can run slightly above 1 for events sourced right at/near the boundary,
+    which is expected and not a bug.
+
+    This only changes what tensor gets fed into DeterministicCNP -- it does
+    not touch the raw theta/phi columns stored elsewhere (HDF5 datasets,
+    manifests, dataframes), so anything downstream (e.g. MF-GP, which reads
+    its own raw detector_R/detector_Z columns) is unaffected.
+    """
+    theta = np.asarray(theta, dtype=np.float64)
+    phi = np.asarray(phi, dtype=np.float64)
+    if theta.ndim != 2 or theta.shape[1] != 2:
+        raise ValueError(f"theta must have shape (N, 2) = [detector_R, detector_Z]; got {theta.shape}")
+    if phi.ndim != 2 or phi.shape[1] != 2:
+        raise ValueError(f"phi must have shape (N, 2) = [s_r, s_z_from_center]; got {phi.shape}")
+    if len(theta) != len(phi):
+        raise ValueError(f"theta/phi length mismatch: {len(theta)} vs {len(phi)}")
+    if r_ref <= 0 or z_ref <= 0:
+        raise ValueError("r_ref and z_ref must be positive")
+
+    detector_R = theta[:, 0]
+    detector_Z = theta[:, 1]
+    s_r = phi[:, 0]
+    s_z_from_center = phi[:, 1]
+
+    if np.any(detector_R <= 0) or np.any(detector_Z <= 0):
+        raise ValueError("detector_R and detector_Z must be positive (can't divide s_r/s_z_from_center by them)")
+
+    detector_R_norm = detector_R / r_ref
+    detector_Z_norm = detector_Z / z_ref
+    s_r_frac = s_r / detector_R
+    s_z_frac = s_z_from_center / detector_Z
+
+    return np.stack([detector_R_norm, detector_Z_norm, s_r_frac, s_z_frac], axis=1).astype(np.float32)
+
+# -----------------------------------------------------------------------------
 # CNP model
 # -----------------------------------------------------------------------------
 class MLP(nn.Module):
+    """Linear -> LayerNorm -> ReLU -> Dropout stack.
+
+    LayerNorm is inserted after every hidden Linear layer (never after the
+    final output layer, which must stay free to produce raw logits/sigma).
+    This keeps activation scale/variance consistent from layer to layer
+    regardless of input scale, which is what prevents the signal from a
+    deep stack from collapsing to a near-constant output as depth grows.
+    """
     def __init__(self, sizes: Sequence[int], dropout: float = 0.0) -> None:
         super().__init__()
         layers: list[nn.Module] = []
         for i in range(len(sizes) - 1):
             layers.append(nn.Linear(sizes[i], sizes[i+1]))
             if i < len(sizes) - 2:
+                layers.append(nn.LayerNorm(sizes[i+1]))
                 layers.append(nn.ReLU())
                 if dropout > 0:
                     layers.append(nn.Dropout(dropout))
@@ -153,10 +225,15 @@ class DeterministicCNP(nn.Module):
         self.x_dim = int(x_dim)
         self.n_classes = int(n_classes)
 
+        # Trimmed from 8 hidden layers to 4: with a low-dimensional x (a
+        # handful of physical features) and no normalization, the old 8-layer
+        # stack was deep enough that per-event signal from x/context vanished
+        # almost completely by the output layer. 4 layers + LayerNorm keeps
+        # plenty of capacity for a 100-way decision without that collapse.
         if encoder_sizes is None:
-            encoder_sizes = [x_dim + n_classes, 32, 64, hidden, hidden, hidden, 64, 48, repr_dim]
+            encoder_sizes = [x_dim + n_classes, 64, hidden, hidden, repr_dim]
         if decoder_sizes is None:
-            decoder_sizes = [x_dim + repr_dim, 32, 64, hidden, hidden, hidden, 64, 48, n_classes*2]
+            decoder_sizes = [x_dim + repr_dim, 64, hidden, hidden, n_classes*2]
 
         self.encoder_sizes = list(encoder_sizes)
         self.decoder_sizes = list(decoder_sizes)
@@ -184,7 +261,7 @@ class DeterministicCNP(nn.Module):
         raw_sigma = out[:, self.n_classes :]
         sigma = F.softplus(raw_sigma) + 1e-6
         return logits, sigma
-        
+
     @torch.no_grad()
     def predict_proba_mc(
         self,
@@ -386,6 +463,61 @@ def _plot_probability_monitor(
     plt.close(fig)
 
 # -----------------------------------------------------------------------------
+# Checkpoint saving
+# -----------------------------------------------------------------------------
+def _write_checkpoint(
+    model_path: Path,
+    *,
+    model: DeterministicCNP,
+    x_dim: int,
+    n_classes: int,
+    repr_dim: int,
+    hidden: int,
+    dropout: float,
+    epochs_total: int,
+    epochs_completed: int,
+    context_mode: str,
+    version: str,
+    input_names: Optional[Sequence[str]],
+    class_names: Optional[Sequence[str]],
+    inference_context_x: torch.Tensor,
+    inference_context_y: torch.Tensor,
+    checkpoint_metadata: Optional[dict],
+    warmup_steps: int,
+    warmup_pool_size: int,
+) -> None:
+    """Write (overwrite) the checkpoint file for the current model state.
+
+    Used both for the periodic end-of-epoch checkpoint and the final save --
+    they're the same operation, just called at different points in training,
+    so there's a single place that defines the checkpoint schema.
+    """
+    torch.save({
+        "checkpoint_format": CNP_CHECKPOINT_FORMAT,
+        "state_dict": model.state_dict(),
+        "x_dim": x_dim,
+        "n_classes": n_classes,
+        "y_dim": n_classes,  # compatibility/convenience
+        "repr_dim": repr_dim,
+        "hidden": hidden,
+        "dropout": dropout,
+        "encoder_sizes": model.encoder_sizes,
+        "decoder_sizes": model.decoder_sizes,
+        "epochs": epochs_total,
+        "epochs_completed": epochs_completed,
+        "context_mode": context_mode,
+        "version": version,
+        "input_names": list(input_names) if input_names is not None else None,
+        "class_names": list(class_names) if class_names is not None else None,
+        "inference_context_x": inference_context_x,
+        "inference_context_y": inference_context_y,
+        "metadata": dict(checkpoint_metadata or {}),
+        "warmup_steps": warmup_steps,
+        "warmup_pool_size": warmup_pool_size,
+    },
+    model_path,)
+
+# -----------------------------------------------------------------------------
 # Training
 # -----------------------------------------------------------------------------
 def train_cnp(
@@ -416,6 +548,8 @@ def train_cnp(
     input_names: Optional[Sequence[str]] = None,
     class_names: Optional[Sequence[str]] = None,
     checkpoint_metadata: Optional[dict] = None,
+    warmup_steps: int = 0,
+    warmup_pool_size: int = 8,
 ) -> TrainResult:
     """
     Train the Categorical CNP on externally supplied data
@@ -434,6 +568,10 @@ def train_cnp(
     loss_fn(logits, target)
         Optional external loss
         Defaults to hard/soft categorical cross entropy
+
+    Note: x should already be normalized to an O(1) scale by the caller
+    (e.g. via build_cnp_features below) before it's handed to train_batch_fn/
+    validation_batch_fn/etc. This module applies no rescaling of its own.
     """
     # Checks
     if n_classes < 2:
@@ -442,6 +580,10 @@ def train_cnp(
         raise ValueError("Epochs must be positive")
     if batch_size < 4:
         raise ValueError("Batch size must be atleast 4")
+    if warmup_steps < 0:
+        raise ValueError("warmup_steps must be non-negative (0 disables warm-up)")
+    if warmup_steps > 0 and warmup_pool_size < 1:
+        raise ValueError("warmup_pool_size must be atleast 1 when warmup_steps > 0")
 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -465,6 +607,18 @@ def train_cnp(
     if class_names is not None and len(class_names) != n_classes:
         raise ValueError(f"Class names has {len(class_names)} entries but n_classes={n_classes}")
 
+    warmup_pool: list[ClassificationBatch] = []
+    if warmup_steps > 0:
+        warmup_pool = [
+            _ensure_batch(train_batch_fn(batch_size))
+            for _ in range(max(1, warmup_pool_size))
+        ]
+        print(f"[warmup] ENABLED: Global steps 0-{warmup_steps - 1} will reuse a fixed pool of {len(warmup_pool)} batch(es)")
+    else:
+        print("[warmup] DISABLED: Every step samples a fresh batch.")
+
+    _warmup_transition_logged = warmup_steps == 0  # nothing to announce if warmup was never on
+
     model = DeterministicCNP(
         x_dim=x_dim,
         n_classes=n_classes,
@@ -478,6 +632,41 @@ def train_cnp(
     optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate, weight_decay=weight_decay)
     rng = np.random.default_rng(seed)
 
+    # Keep the context to save with the model. Sampled once up front (rather
+    # than after the loop) so it's available for every per-epoch checkpoint,
+    # not just a final save.
+    context_batch = _ensure_batch(inference_context_fn(inference_context_size))
+    if len(context_batch.x) < 2:
+        raise ValueError("Inference context provider returned fewer than 2 samples.")
+    if context_batch.x.shape[1] != x_dim:
+        raise ValueError(f"Inference context x_dim={context_batch.x.shape[1]} does not match {x_dim}")
+    inference_context_x = context_batch.x.detach().cpu().to(torch.float32).contiguous()
+    inference_context_y = target_distribution(context_batch.y, n_classes).detach().cpu().contiguous()
+
+    model_path = out_dir / f"cnp_{version}_model.pth"
+
+    def checkpoint(epochs_completed: int) -> None:
+        _write_checkpoint(
+            model_path,
+            model=model,
+            x_dim=x_dim,
+            n_classes=n_classes,
+            repr_dim=repr_dim,
+            hidden=hidden,
+            dropout=dropout,
+            epochs_total=epochs,
+            epochs_completed=epochs_completed,
+            context_mode=context_mode,
+            version=version,
+            input_names=input_names,
+            class_names=class_names,
+            inference_context_x=inference_context_x,
+            inference_context_y=inference_context_y,
+            checkpoint_metadata=checkpoint_metadata,
+            warmup_steps=warmup_steps,
+            warmup_pool_size=warmup_pool_size,
+        )
+
     history_rows: list[dict[str, float]] = []
     global_step = 0
     latest_monitor: Optional[Path] = None
@@ -486,13 +675,23 @@ def train_cnp(
         if epoch_batches_fn is None:
             # Make sure to reuse the already sampled epoch 0 or else its discarded
             def sampled_batches() -> Iterable[ClassificationBatch]:
+                nonlocal _warmup_transition_logged
                 if epoch == 0:
                     yield initial_batch
                     start=1
                 else:
                     start=0
                 for _ in range(start, steps_per_epoch):
-                    yield _ensure_batch(train_batch_fn(batch_size))
+                    if warmup_steps > 0 and global_step < warmup_steps:
+                        yield warmup_pool[global_step % len(warmup_pool)]
+                    else:
+                        if not _warmup_transition_logged:
+                            tqdm.write(
+                                f"[warmup] complete at global_step={global_step}; "
+                                "now sampling a fresh batch every step."
+                            )
+                            _warmup_transition_logged = True
+                        yield _ensure_batch(train_batch_fn(batch_size))
 
             batch_iter = sampled_batches()
             total = steps_per_epoch
@@ -513,7 +712,7 @@ def train_cnp(
 
             cx, cy, tx, ty = split_context_target(
                 x, y, n_classes = n_classes,
-                context_ratio = context_ratio, 
+                context_ratio = context_ratio,
                 rng = rng,
                 context_mode = context_mode,
             )
@@ -522,7 +721,7 @@ def train_cnp(
             train_loss = loss_fn(logits, ty)
             if not torch.is_tensor(train_loss) or train_loss.ndim != 0:
                 raise ValueError("Loss Function must return one scalar torch.Tensor")
-            
+
             optimizer.zero_grad()
             train_loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
@@ -596,41 +795,11 @@ def train_cnp(
                     display(Image(filename=str(latest_monitor)))
                 except Exception as e:
                     print(f"[warn] Could not display monitor plot inline")
-                
+
             global_step += 1
 
-    # Keep the context to save with the model
-    context_batch = _ensure_batch(inference_context_fn(inference_context_size))
-    if len(context_batch.x) < 2:
-        raise ValueError("Inference context provider returned fewer than 2 samples.")
-    if context_batch.x.shape[1] != x_dim:
-        raise ValueError(f"Inference context x_dim={context_batch.x.shape[1]} does not match {x_dim}")     
-    inference_context_x = context_batch.x.detach().cpu().to(torch.float32).contiguous()
-    inference_context_y = target_distribution(context_batch.y, n_classes).detach().cpu().contiguous()
-
-    # Save model
-    model_path = out_dir / f"cnp_{version}_model.pth"
-    torch.save({
-        "checkpoint_format": CNP_CHECKPOINT_FORMAT,
-        "state_dict": model.state_dict(),
-        "x_dim": x_dim,
-        "n_classes": n_classes,
-        "y_dim": n_classes,  # compatibility/convenience
-        "repr_dim": repr_dim,
-        "hidden": hidden,
-        "dropout": dropout,
-        "encoder_sizes": model.encoder_sizes,
-        "decoder_sizes": model.decoder_sizes,
-        "epochs": epochs,
-        "context_mode": context_mode,
-        "version": version,
-        "input_names": list(input_names) if input_names is not None else None,
-        "class_names": list(class_names) if class_names is not None else None,
-        "inference_context_x": inference_context_x,
-        "inference_context_y": inference_context_y,
-        "metadata": dict(checkpoint_metadata or {}),
-    },
-    model_path,)
+        checkpoint(epoch + 1)
+        tqdm.write(f"[checkpoint] epoch {epoch + 1}/{epochs} -> saved {model_path}")
 
     history_df = pd.DataFrame(history_rows)
     history_csv = out_dir / f"cnp_{version}_history.csv"
@@ -644,7 +813,7 @@ def train_cnp(
         history_plot=history_plot,
         monitor_plot=latest_monitor,
     )
-        
+
 # -----------------------------------------------------------------------------
 # Checkpoint loading
 # -----------------------------------------------------------------------------
@@ -688,7 +857,7 @@ def load_cnp_inference_checkpoint(
 ) -> tuple[DeterministicCNP, torch.Tensor, torch.Tensor, dict]:
     model, ckpt = load_cnp_checkpoint(model_path, device=device)
     dev = next(model.parameters()).device
-    
+
     required = {"inference_context_x", "inference_context_y"}
     missing = sorted(required - set(ckpt))
     if missing:
@@ -740,7 +909,7 @@ def predict_distribution(
     for start in range(0, len(x_tensor), chunk_size):
         target_x = x_tensor[start : start + chunk_size].to(dev)
         mean, std = model.predict_proba_mc(
-            context_x, 
+            context_x,
             context_y,
             target_x,
             mc_samples=mc_samples,

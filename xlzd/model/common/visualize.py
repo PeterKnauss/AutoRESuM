@@ -6,29 +6,35 @@ This module is intentionally visualization-only.
 Shell definitions and shell assignment are owned by ``position_shells.py``.
 This file may construct a ShellConfig for a plot, but it does not independently
 implement shell boundaries or shell membership.
-
-Current plotting functionality:
-    - shell histograms
-    - CNP predicted-vs-true shell occupancy
-    - input shell occupancy with exponential fit
-    - interactive 3D source/end-point visualization
 """
 
 from __future__ import annotations
 
-import glob
+import glob, sys
 from pathlib import Path
 from typing import Optional, Sequence
 
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import plotly.graph_objects as go
 from scipy.optimize import curve_fit
 from matplotlib.colors import LogNorm
 from matplotlib.ticker import FuncFormatter
 
-from shells import (
+def find_repo_root(start: Path | None=None) -> Path:
+    """Find the repository root containing the generic CNP and MF-GP modules."""
+    start = (start or Path.cwd()).resolve()
+    for candidate in [start, *start.parents]:
+        if (candidate / 'cnp.py').exists() and (candidate / 'mfgp.py').exists():
+            return candidate
+    raise RuntimeError('Could not find the XLZD repo root from the current working directory.')
+
+
+REPO_ROOT = find_repo_root()
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from positional_shells.shells import (
     ShellConfig,
     build_shell_table,
     positive_shells_for_block,
@@ -99,6 +105,19 @@ def _mfgp_frame(result_or_frame):
 # -----------------------------------------------------------------------------
 # Plot Utilities
 # -----------------------------------------------------------------------------
+# Font sizes shared by the plots below. Raise these to make text larger everywhere.
+TITLE_FS = 18
+SUPTITLE_FS = 20
+LABEL_FS = 16
+TICK_FS = 14
+LEGEND_FS = 13
+
+
+def _style_axis(ax) -> None:
+    """Apply the shared tick-label font size to an axis."""
+    ax.tick_params(axis="both", which="major", labelsize=TICK_FS)
+
+
 def _exponential(x: np.ndarray, amplitude: float, exponent: float) -> np.ndarray:
     """Exponential model used only for the shell-occupancy visualization."""
     return amplitude * np.exp(exponent * x)
@@ -193,8 +212,8 @@ def plot_shell_histogram(
 
     ax.hist(data, bins=bins, edgecolor="black")
     ax.set_xlim(shell_start - 0.5, shell_end + 0.5)
-    ax.set_xlabel("Shell Number")
-    ax.set_ylabel("Count")
+    ax.set_xlabel("Shell Number", fontsize=LABEL_FS)
+    ax.set_ylabel("Count", fontsize=LABEL_FS)
     ax.set_title(title)
     ax.grid(True, alpha=0.3)
     ax.set_axisbelow(True)
@@ -203,23 +222,11 @@ def plot_cnp_pred_shell_occupancy(
     mfgp_path: str | Path,
     outpath: str | Path | None = None,
 ) -> tuple[plt.Figure, list[plt.Axes]]:
-    """
-    Plot shell occupancy using the aggregated prediction CSV.
-
-    Required columns:
-        shell_index
-        y_cnp
-        y_raw
-        n_samples
-
-    Panels:
-        1. True shell occupancy
-        2. Summed predicted shell probabilities
-        3. Fractional difference: (predicted - true) / true
-    """
+    """Plot true, predicted, and percent-difference shell distributions."""
     mfgp_path = Path(mfgp_path)
     if not mfgp_path.exists():
         raise FileNotFoundError(f"Prediction CSV does not exist: {mfgp_path}")
+
     prob_data = pd.read_csv(mfgp_path)
     required_columns = {
         "shell_index",
@@ -227,117 +234,95 @@ def plot_cnp_pred_shell_occupancy(
         "y_raw",
         "n_samples",
     }
-
     missing_columns = required_columns - set(prob_data.columns)
     if missing_columns:
         raise ValueError(f"Prediction CSV is missing required columns: {sorted(missing_columns)}")
     if prob_data.empty:
         raise ValueError(f"Prediction CSV contains no rows: {mfgp_path}")
+
     for column in required_columns:
         prob_data[column] = pd.to_numeric(prob_data[column], errors="coerce")
-    if prob_data[list(required_columns)].isna().any().any():
-        bad_columns = [
-            column
-            for column in required_columns
-            if prob_data[column].isna().any()
-        ]
-        raise ValueError(f"Prediction CSV contains missing or non-numeric values in: {sorted(bad_columns)}")
 
+    bad_columns = [column for column in required_columns if prob_data[column].isna().any()]
+    if bad_columns:
+        raise ValueError(f"Prediction CSV contains missing or non-numeric values in: {sorted(bad_columns)}")
     if (prob_data["n_samples"] < 0).any():
         raise ValueError("Prediction CSV contains negative n_samples values")
     if (prob_data["shell_index"] < 1).any():
         raise ValueError("shell_index must use one-based shell numbering starting at 1")
 
-    # y_cnp and y_raw are group means. Multiplying by n_samples restores
-    # the expected count contribution from each group.
     prob_data["predicted_count"] = prob_data["y_cnp"] * prob_data["n_samples"]
     prob_data["true_count"] = prob_data["y_raw"] * prob_data["n_samples"]
+
     shell_totals = (
-        prob_data
-        .groupby("shell_index", as_index=True)
+        prob_data.groupby("shell_index", as_index=True)
         .agg(
             predicted_count=("predicted_count", "sum"),
             true_count=("true_count", "sum"),
-        ).sort_index())
+        )
+        .sort_index()
+    )
 
     shell_end = int(shell_totals.index.max())
     shell_numbers = np.arange(1, shell_end + 1, dtype=np.int32)
     shell_totals = shell_totals.reindex(shell_numbers, fill_value=0.0)
+
     predicted_counts = shell_totals["predicted_count"].to_numpy(dtype=float)
     true_counts = shell_totals["true_count"].to_numpy(dtype=float)
-
-    # Avoid inf/nan for shells with no true events.
-    count_difference = np.divide(
+    percent_difference = 100.0 * np.divide(
         predicted_counts - true_counts,
         true_counts,
         out=np.full_like(true_counts, np.nan, dtype=float),
         where=true_counts != 0,
     )
 
-    predicted_total = float(predicted_counts.sum())
-    true_total = float(true_counts.sum())
-    total_difference = predicted_total - true_total
-    print(f"Predicted minus truth total: {total_difference:,.2f}")
-    fig, (ax_truth, ax_predicted, ax_difference,) = plt.subplots(3, 1, figsize=(12, 11), sharex=True)
+    print(f"Predicted minus truth total: {predicted_counts.sum() - true_counts.sum():,.2f}")
 
-    positive_values = np.concatenate([true_counts[true_counts > 0], predicted_counts[predicted_counts > 0]])
+    fig, (ax_truth, ax_predicted, ax_difference) = plt.subplots(
+        3,
+        1,
+        figsize=(12, 11),
+        sharex=True,
+    )
+
+    positive_values = np.concatenate([
+        true_counts[true_counts > 0],
+        predicted_counts[predicted_counts > 0],
+    ])
     max_val = float(positive_values.max()) if len(positive_values) else 1.0
 
-    # True shell occupancy
-    ax_truth.bar(
-        shell_numbers,
-        true_counts,
-        edgecolor="black",
-    )
-    ax_truth.set_title("True Shell Distribution")
-    ax_truth.set_ylabel("Event Count")
+    ax_truth.bar(shell_numbers, true_counts, edgecolor="black")
+    ax_truth.set_title("True Shell Distribution", fontsize=TITLE_FS)
+    ax_truth.set_ylabel("Event Count", fontsize=LABEL_FS)
     ax_truth.set_yscale("log")
     ax_truth.set_ylim(1, max(1.0, max_val))
-    ax_truth.set_axisbelow(True)
-    ax_truth.grid(True, which="major", alpha=0.3)
 
-    # Summed predicted shell probabilities
-    ax_predicted.bar(
-        shell_numbers,
-        predicted_counts,
-        edgecolor="black",
-    )
-    ax_predicted.set_title("Summed Predicted Shell Probabilities")
-    ax_predicted.set_ylabel("Expected Count")
+    ax_predicted.bar(shell_numbers, predicted_counts, edgecolor="black")
+    ax_predicted.set_title("Summed Predicted Shell Probabilities", fontsize=TITLE_FS)
+    ax_predicted.set_ylabel("Expected Count", fontsize=LABEL_FS)
     ax_predicted.set_yscale("log")
     ax_predicted.set_ylim(1, max(1.0, max_val))
-    ax_predicted.set_axisbelow(True)
-    ax_predicted.grid(True, which="major", alpha=0.3)
 
-    # Fractional difference between prediction and truth
-    ax_difference.bar(
-        shell_numbers,
-        count_difference,
-        edgecolor="black",
-    )
-    ax_difference.set_title("Occupancy Difference: Predicted - True")
-    ax_difference.set_xlabel("Shell Number")
-    ax_difference.set_ylabel("Fractional Difference")
-    ax_difference.set_axisbelow(True)
-    ax_difference.grid(True, which="major", alpha=0.3)
+    ax_difference.bar(shell_numbers, percent_difference, edgecolor="black")
+    ax_difference.axhline(0.0, linewidth=1.0)
+    ax_difference.set_title("Shell Difference: Predicted - True", fontsize=TITLE_FS)
+    ax_difference.set_xlabel("Shell Number", fontsize=LABEL_FS)
+    ax_difference.set_ylabel("Percent Difference (%)", fontsize=LABEL_FS)
 
-    axes = [
-        ax_truth,
-        ax_predicted,
-        ax_difference,
-    ]
-
+    axes = [ax_truth, ax_predicted, ax_difference]
     for ax in axes:
         ax.set_xlim(0.5, shell_end + 0.5)
-    fig.suptitle("CNP Predicted vs True Shell Occupancy", fontsize=14)
-    fig.tight_layout()
+        ax.grid(True, which="major", alpha=0.3)
+        ax.set_axisbelow(True)
+        _style_axis(ax)
+
+    fig.suptitle("CNP Predicted vs True Shell Occupancy", fontsize=SUPTITLE_FS)
+    fig.tight_layout(rect=(0, 0, 1, 0.96))
+
     if outpath is not None:
         outpath = Path(outpath)
         outpath.parent.mkdir(parents=True, exist_ok=True)
-        fig.savefig(
-            outpath,
-            dpi=200,
-            bbox_inches="tight")
+        fig.savefig(outpath, dpi=200, bbox_inches="tight")
 
     return fig, axes
 
@@ -463,16 +448,18 @@ def plot_input_shell_occupancy(
             f"Regression: {amplitude:.4g} * e^({exponent:.4g}x)",
             xy=(0.05, 0.90),
             xycoords="axes fraction",
+            fontsize=LEGEND_FS,
         )
     except (RuntimeError, ValueError, FloatingPointError) as exc:
         print(f"[warn] Exponential shell-occupancy fit failed: {exc}")
 
     ax.grid(True, alpha=0.3)
     ax.set_axisbelow(True)
-    ax.set_xlabel("Shell Number")
-    ax.set_ylabel("Count")
-    ax.set_title("Shell Occupation")
+    ax.set_xlabel("Shell Number", fontsize=LABEL_FS)
+    ax.set_ylabel("Count", fontsize=LABEL_FS)
+    ax.set_title("Shell Occupation", fontsize=TITLE_FS)
     ax.set_xlim(0.5, nshells + 0.5)
+    _style_axis(ax)
 
     fig.tight_layout()
 
@@ -485,6 +472,136 @@ def plot_input_shell_occupancy(
     )
     plt.close(fig)
 
+def plot_cnp_energy_distribution(
+    prediction_path: str | Path,
+    outpath: str | Path | None = None,
+    *,
+    fidelity: int | None = None,
+    iteration: int | None = 0,
+) -> tuple[plt.Figure, list[plt.Axes]]:
+    """Plot true, predicted, and percent-difference energy distributions."""
+    prediction_path = Path(prediction_path)
+    if not prediction_path.exists():
+        raise FileNotFoundError(f"CNP prediction CSV does not exist: {prediction_path}")
+
+    prob_data = pd.read_csv(prediction_path)
+    required_columns = {
+        "energy_bin",
+        "energy_low",
+        "energy_high",
+        "energy_center",
+        "y_cnp",
+        "y_raw",
+        "n_samples",
+    }
+    missing_columns = required_columns - set(prob_data.columns)
+    if missing_columns:
+        raise ValueError(f"Prediction CSV is missing required columns: {sorted(missing_columns)}")
+
+    if iteration is not None:
+        if "iteration" not in prob_data.columns:
+            raise ValueError("Prediction CSV has no iteration column")
+        prob_data = prob_data[prob_data["iteration"].astype(int) == int(iteration)].copy()
+
+    if fidelity is not None:
+        if "fidelity" not in prob_data.columns:
+            raise ValueError("Prediction CSV has no fidelity column")
+        prob_data = prob_data[prob_data["fidelity"].astype(int) == int(fidelity)].copy()
+
+    if prob_data.empty:
+        raise ValueError("Prediction CSV contains no rows after filtering")
+
+    for column in required_columns:
+        prob_data[column] = pd.to_numeric(prob_data[column], errors="coerce")
+
+    bad_columns = [column for column in required_columns if prob_data[column].isna().any()]
+    if bad_columns:
+        raise ValueError(f"Prediction CSV contains missing or non-numeric values in: {sorted(bad_columns)}")
+    if (prob_data["n_samples"] < 0).any():
+        raise ValueError("Prediction CSV contains negative n_samples values")
+    if (prob_data["energy_bin"] < 0).any():
+        raise ValueError("energy_bin must use zero-based non-negative numbering")
+
+    prob_data["predicted_count"] = prob_data["y_cnp"] * prob_data["n_samples"]
+    prob_data["true_count"] = prob_data["y_raw"] * prob_data["n_samples"]
+
+    energy_totals = (
+        prob_data.groupby("energy_bin", as_index=False, sort=True)
+        .agg(
+            energy_low=("energy_low", "first"),
+            energy_high=("energy_high", "first"),
+            energy_center=("energy_center", "first"),
+            predicted_count=("predicted_count", "sum"),
+            true_count=("true_count", "sum"),
+        )
+        .sort_values("energy_bin", kind="mergesort")
+        .reset_index(drop=True)
+    )
+
+    energy = energy_totals["energy_center"].to_numpy(dtype=float)
+    widths = (energy_totals["energy_high"] - energy_totals["energy_low"]).to_numpy(dtype=float)
+    predicted_counts = energy_totals["predicted_count"].to_numpy(dtype=float)
+    true_counts = energy_totals["true_count"].to_numpy(dtype=float)
+    percent_difference = 100.0 * np.divide(
+        predicted_counts - true_counts,
+        true_counts,
+        out=np.full_like(true_counts, np.nan, dtype=float),
+        where=true_counts != 0,
+    )
+
+    print(f"Predicted minus truth total: {predicted_counts.sum() - true_counts.sum():,.2f}")
+
+    fig, (ax_truth, ax_predicted, ax_difference) = plt.subplots(
+        3,
+        1,
+        figsize=(12, 11),
+        sharex=True,
+    )
+
+    positive_values = np.concatenate([
+        true_counts[true_counts > 0],
+        predicted_counts[predicted_counts > 0],
+    ])
+    max_val = float(positive_values.max()) if len(positive_values) else 1.0
+
+    ax_truth.bar(energy, true_counts, width=widths, edgecolor="black")
+    ax_truth.set_title("True Energy Distribution", fontsize=TITLE_FS)
+    ax_truth.set_ylabel("Event Count", fontsize=LABEL_FS)
+    ax_truth.set_yscale("log")
+    ax_truth.set_ylim(1, max(1.0, max_val))
+
+    ax_predicted.bar(energy, predicted_counts, width=widths, edgecolor="black")
+    ax_predicted.set_title("Summed Predicted Energy Probabilities", fontsize=TITLE_FS)
+    ax_predicted.set_ylabel("Expected Count", fontsize=LABEL_FS)
+    ax_predicted.set_yscale("log")
+    ax_predicted.set_ylim(1, max(1.0, max_val))
+
+    ax_difference.bar(energy, percent_difference, width=widths, edgecolor="black")
+    ax_difference.axhline(0.0, linewidth=1.0)
+    ax_difference.set_title("Energy Difference: Predicted - True", fontsize=TITLE_FS)
+    ax_difference.set_xlabel("Deposited Energy", fontsize=LABEL_FS)
+    ax_difference.set_ylabel("Percent Difference (%)", fontsize=LABEL_FS)
+
+    axes = [ax_truth, ax_predicted, ax_difference]
+    energy_min = float(energy_totals["energy_low"].min())
+    energy_max = float(energy_totals["energy_high"].max())
+
+    for ax in axes:
+        ax.set_xlim(energy_min, energy_max)
+        ax.grid(True, which="major", alpha=0.3)
+        ax.set_axisbelow(True)
+        _style_axis(ax)
+
+    fig.suptitle("CNP Predicted vs True Inner-Detector Energy Distribution", fontsize=SUPTITLE_FS)
+    fig.tight_layout(rect=(0, 0, 1, 0.96))
+
+    if outpath is not None:
+        outpath = Path(outpath)
+        outpath.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(outpath, dpi=200, bbox_inches="tight")
+
+    return fig, axes
+
 # -----------------------------------------------------------------------------
 # MFGP Plots
 # -----------------------------------------------------------------------------
@@ -494,8 +611,14 @@ def plot_mfgp_mean_uncertainty(
     y_col="detector_Z",
     hf_points=None,
     outpath=None,
+    x_lim=None,
+    y_lim=None,
 ):
-    """Plot MF-GP predicted HF mean and 1-sigma uncertainty over a 2D grid."""
+    """Plot MF-GP predicted HF mean and relative 1-sigma uncertainty over a 2D grid.
+
+    The right panel shows ``100 * mf_std / |mf_prediction|`` (percent), i.e. the
+    uncertainty relative to the predicted mean at the same grid point. Axes are in mm.
+    """
     df = _mfgp_frame(grid_result)
 
     required = {x_col, y_col, "mf_prediction", "mf_std"}
@@ -513,13 +636,20 @@ def plot_mfgp_mean_uncertainty(
     std = df["mf_std"].to_numpy(dtype=float).reshape(len(y), len(x))
 
     mean_eps = _positive_plot_floor(mean)
-    std_eps = _positive_plot_floor(std)
-
     mean_plot = np.maximum(mean, mean_eps)
-    std_plot = np.maximum(std, std_eps)
+
+    # Relative uncertainty (%) = sigma / |mean| at each grid point. Points where the
+    # mean is exactly zero (or non-finite) have no defined ratio and are left blank.
+    abs_mean = np.abs(mean)
+    rel_pct = np.full_like(std, np.nan, dtype=float)
+    np.divide(100.0 * std, abs_mean, out=rel_pct, where=(abs_mean > 0) & np.isfinite(std))
+    rel_pct = np.where(np.isfinite(rel_pct) & (rel_pct > 0), rel_pct, np.nan)
+    if np.all(np.isnan(rel_pct)):
+        raise ValueError("Relative uncertainty is undefined everywhere (mean is zero or std is non-positive)")
+    std_plot = np.ma.masked_invalid(rel_pct)
 
     mean_min, mean_max = mean_plot.min(), mean_plot.max()
-    std_min, std_max = std_plot.min(), std_plot.max()
+    std_min, std_max = float(np.nanmin(rel_pct)), float(np.nanmax(rel_pct))
 
     if np.isclose(mean_min, mean_max):
         mean_max = mean_min * 1.01
@@ -529,7 +659,7 @@ def plot_mfgp_mean_uncertainty(
     mean_levels = np.geomspace(mean_min, mean_max, 25)
     std_levels = np.geomspace(std_min, std_max, 25)
 
-    fig, axes = plt.subplots(1, 2, figsize=(14, 5.5), sharex=True, sharey=True)
+    fig, axes = plt.subplots(1, 2, figsize=(16, 6.5), sharex=True, sharey=True)
 
     im0 = axes[0].contourf(x, y, mean_plot, levels=mean_levels,
                            norm=LogNorm(vmin=mean_min, vmax=mean_max))
@@ -539,14 +669,16 @@ def plot_mfgp_mean_uncertainty(
     cbar0 = fig.colorbar(im0, ax=axes[0])
     cbar1 = fig.colorbar(im1, ax=axes[1])
     
-    cbar0.set_label("MF-GP prediction")
-    cbar1.set_label("1σ uncertainty")
-    
+    cbar0.set_label("MF-GP prediction", fontsize=LABEL_FS)
+    cbar1.set_label("Relative 1σ uncertainty (%)", fontsize=LABEL_FS)
+
     _format_log_colorbar(cbar0, mean_min, mean_max)
     _format_log_colorbar(cbar1, std_min, std_max)
+    cbar0.ax.tick_params(labelsize=TICK_FS)
+    cbar1.ax.tick_params(labelsize=TICK_FS)
 
-    axes[0].set_title("Predicted HF Mean")
-    axes[1].set_title("Predicted HF Uncertainty")
+    axes[0].set_title("Predicted HF Mean", fontsize=TITLE_FS)
+    axes[1].set_title("Predicted HF Relative Uncertainty", fontsize=TITLE_FS)
 
     if hf_points is not None:
         if isinstance(hf_points, pd.DataFrame):
@@ -557,16 +689,23 @@ def plot_mfgp_mean_uncertainty(
         for ax in axes:
             ax.scatter(points[:, 0], points[:, 1], facecolors="white",
                        edgecolors="black", s=35, label=f"HF training points (n={len(points)})")
-            ax.legend()
+            ax.legend(fontsize=LEGEND_FS)
 
     for ax in axes:
-        ax.set_xlabel(x_col)
-        ax.set_ylabel(y_col)
-        ax.set_xlim(0, x.max())
-        ax.set_ylim(0, y.max())
+        ax.set_xlabel(f"{x_col} (mm)", fontsize=LABEL_FS)
+        ax.set_ylabel(f"{y_col} (mm)", fontsize=LABEL_FS)
+        if not x_lim: 
+            ax.set_xlim(0, x.max())
+        else: 
+            ax.set_xlim(x_lim[0], x_lim[1])
+        if not y_lim:
+            ax.set_ylim(0, y.max())
+        else:
+            ax.set_ylim(y_lim[0], y_lim[1])
         ax.grid(alpha=0.2)
+        _style_axis(ax)
 
-    fig.suptitle("MF-GP High-Fidelity Prediction")
+    fig.suptitle("MF-GP High-Fidelity Prediction", fontsize=SUPTITLE_FS)
     fig.tight_layout()
 
     if outpath is not None:

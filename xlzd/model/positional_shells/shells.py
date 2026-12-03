@@ -18,7 +18,7 @@ from tqdm.auto import tqdm
 
 try:
     import tomllib
-except:
+except ModuleNotFoundError:
     import tomli as tomllib
 
 
@@ -43,7 +43,13 @@ import mfgp
 
 TARGET_COLUMN = "target_shell"
 THETA_HEADERS = ["detector_R", "detector_Z"]
-PHI_HEADERS = ["s_r", "s_z_from_center"]
+POSITION_HEADERS = ["s_r", "s_z_from_center"]
+DIRECTION_HEADERS = ["dir_r", "dir_z"]
+ENERGY_INPUT_HEADERS = ["E0"]
+PHI_HEADERS = [*POSITION_HEADERS, *DIRECTION_HEADERS, *ENERGY_INPUT_HEADERS]
+RAW_DIRECTION_COLUMNS = ["dirX", "dirY", "dirZ"]
+SIM_INPUT_COLUMNS = [*RAW_DIRECTION_COLUMNS, "E0", "weight"]  # required in every simulation CSV
+E0_REF = 2.5  # MeV; scale applied to the E0 input so it is O(1)
 MANIFEST_NAME = "file_manifest.csv"
 
 
@@ -61,7 +67,7 @@ class HFValidationSplitConfig:
         if not 0.0 < self.validation_fraction < 1.0:
             raise ValueError(f"Validation Fraction must be between 0 and 1, got {self.validation_fraction}")
 
-@dataclass(slots=True)
+@dataclass
 class ShellConfig:
     """Top level config that houses all data about shell distributions"""
     R_max: float | None = None
@@ -81,6 +87,16 @@ class ShellConfig:
         if self.min_candidate_events <= 0:
             raise ValueError("min_candidate_events must be positive.")
 
+    @property
+    def n_classes(self) -> int:
+        """Number of shell classes used by the CNP."""
+        return int(self.n_shells)
+
+    @property
+    def phi_headers(self) -> list[str]:
+        """Event-level CNP inputs: source position, source direction, and initial energy."""
+        return list(PHI_HEADERS)
+
 @dataclass(frozen=True)
 class PreparationConfig:
     file_load: FileLoadConfig
@@ -88,9 +104,12 @@ class PreparationConfig:
     sampling: SamplingConfig
     shell: ShellConfig
     output: OutputConfig
+    manifest_name: str = MANIFEST_NAME
 
     def validate(self) -> None:
         self.split.validate()
+        if not str(self.manifest_name).strip():
+            raise ValueError("manifest must be non-empty")
         for section in (self.file_load, self.sampling, self.shell, self.output):
             validate = getattr(section, "validate", None)
             if callable(validate):
@@ -105,7 +124,7 @@ class PreparationResult:
     shell_table_path: Path
     manifest_path: Path
 
-@dataclass(slots=True)
+@dataclass
 class ShellEventBlock:
     features: np.ndarray
     truth_shell: np.ndarray
@@ -172,9 +191,9 @@ def print_summary(
     *,
     files_loaded: list[Path],
     total_events_loaded: int,
-    lf_training_pool: pd.DataFrame,
-    hf_training_pool: pd.DataFrame,
-    hf_validation_pool: pd.DataFrame,
+    lf_training_pool: pd.DataFrame | np.ndarray,
+    hf_training_pool: pd.DataFrame | np.ndarray,
+    hf_validation_pool: pd.DataFrame | np.ndarray,
     block_summaries: dict[str, dict[str, int | tuple[int, int]]],
     shell_cfg: ShellConfig,
     validation_fraction: float,
@@ -192,8 +211,9 @@ def print_summary(
         size_range = info["size_range"]
         print(f"{label}: blocks={info['block_count']}, block_size_range={size_range[0]}-{size_range[1]}, unused_leftover_rows={info['leftover_rows']}")
 
-def load_config(path: Path) -> dict:
+def load_config(path: str | Path) -> dict:
     """Loads either a JSON or a TOML config"""
+    path = Path(path)
     if not path.exists():
         raise FileNotFoundError(f"Config file does not exist at {path}")
 
@@ -231,13 +251,14 @@ def load_file_manifest(input_dir: Path, manifest_name: str = MANIFEST_NAME) -> p
 
     manifest = manifest.copy()
     manifest["filename"] = manifest["filename"].astype(str).str.strip()
-    manifest["R"] = pd.to_numeric(manifest["R"], errors="coerce")
-    manifest["Z"] = pd.to_numeric(manifest["Z"], errors="coerce")
-    manifest["z_center"] = pd.to_numeric(manifest["z_center"], errors="coerce")
+    for column in ("R", "Z", "z_center"):
+        manifest[column] = pd.to_numeric(manifest[column], errors="coerce")
     manifest["fidelity"] = _validate_fidelity_series(
         manifest["fidelity"],
         context="file_manifest.csv",
     )
+    if manifest[["R", "Z", "z_center"]].isna().any().any():
+        raise ValueError("Manifest contains missing/non-numeric R, Z, or z_center values")
     if manifest["filename"].isna().any() or (manifest["filename"] == "").any():
         raise ValueError("Manifest contains missing filename values.")
     manifest["filename"] = manifest["filename"].astype(str)
@@ -300,6 +321,7 @@ def build_config(config_path: str | Path) -> PreparationConfig:
             output_dir=Path(data["output_dir"]),
             output_format=str(data.get("output_format", "csv")),
         ),
+        manifest_name=str(data.get("manifest", MANIFEST_NAME)),
     )
 
     config.validate()
@@ -403,6 +425,72 @@ def positive_shells_for_block(block_df: pd.DataFrame, shell_table_df: pd.DataFra
 
     return positive_shell
 
+def add_local_direction_features(df: pd.DataFrame) -> pd.DataFrame:
+    """Rotate the lab-frame source direction into the detector's symmetry frame.
+
+    dir_r: component along the source's outward radial direction (negative = pointing inward).
+    dir_z: dirZ with its sign flipped for sources below z_center (negative = toward the midplane).
+    The tangential component is fixed by the unit norm up to sign, so it is not an input.
+    """
+    sx, sy = (df[c].to_numpy(dtype=float) for c in ("sx", "sy"))
+    dx, dy, dz = (df[c].to_numpy(dtype=float) for c in RAW_DIRECTION_COLUMNS)
+    s_r = np.hypot(sx, sy)
+    on_axis = s_r <= 1e-9
+    radial = np.where(on_axis, np.hypot(dx, dy), (dx * sx + dy * sy) / np.where(on_axis, 1.0, s_r))
+    side = np.where(df["s_z_signed"].to_numpy(dtype=float) < 0.0, -1.0, 1.0)
+    out = df.copy()
+    out["dir_r"] = radial
+    out["dir_z"] = dz * side
+    return out
+
+def scale_extra_inputs(values: np.ndarray, headers: Sequence[str]) -> np.ndarray:
+    """Scale non-position CNP inputs (direction cosines are already O(1); E0 is divided by E0_REF)."""
+    out = np.asarray(values, dtype=np.float32).copy()
+    for j, name in enumerate(headers):
+        if name == "E0":
+            out[:, j] /= np.float32(E0_REF)
+    return out
+
+def add_shell_input_features(
+    df: pd.DataFrame,
+    *,
+    phi_headers: Sequence[str] = PHI_HEADERS,
+    z_center: float | None = None,
+) -> pd.DataFrame:
+    """Add the derived CNP input columns (s_r, dir_r, dir_z) that are not read straight from the CSV.
+
+    Direction and E0 inputs need the raw dirX, dirY, dirZ and E0 columns, which
+    ``load_event_file(..., extra_columns=SIM_INPUT_COLUMNS)`` provides.
+    """
+    use_direction = any(c in DIRECTION_HEADERS for c in phi_headers)
+    use_e0 = any(c in ENERGY_INPUT_HEADERS for c in phi_headers)
+
+    required = {"sx", "sy", "sz"}
+    if use_direction:
+        required |= set(RAW_DIRECTION_COLUMNS)
+    if use_e0:
+        required.add("E0")
+    missing = required - set(df.columns)
+    if missing:
+        raise ValueError(
+            f"Events are missing required columns: {sorted(missing)}. "
+            "Direction and E0 inputs need CSVs with dirX, dirY, dirZ and E0 columns."
+        )
+
+    work = df.copy()
+    if "s_r" not in work.columns:
+        work["s_r"] = np.hypot(work["sx"].to_numpy(dtype=float), work["sy"].to_numpy(dtype=float))
+
+    if use_direction:
+        if z_center is None and "detector_z_center" in work.columns and len(work):
+            z_center = float(work["detector_z_center"].iloc[0])
+        if z_center is None:
+            raise ValueError("z_center is required to build direction features")
+        work["s_z_signed"] = work["sz"].to_numpy(dtype=float) - float(z_center)
+        work = add_local_direction_features(work)
+
+    return work
+
 def build_shell_event_block(
     *,
     block_df: pd.DataFrame,
@@ -445,9 +533,10 @@ def assign_shell_labels_for_file(
     *,
     events: pd.DataFrame,
     shell_table_df: pd.DataFrame,
-    phi_headers: Sequence[str],
+    phi_headers: Sequence[str] = PHI_HEADERS,
+    z_center: float | None = None,
 ) -> pd.DataFrame:
-    work = events.copy()
+    work = add_shell_input_features(events, phi_headers=phi_headers, z_center=z_center)
     if EVENT_ID_COLUMN in work.columns:
         work["original_event_id"] = work[EVENT_ID_COLUMN].to_numpy()
     else:
@@ -478,28 +567,57 @@ def assign_shell_labels_for_file(
 
     return labeled.reset_index(drop=True)
 
-def split_hf_training_validation(
+def compact_shell_events(events: pd.DataFrame, *, source_categories: Sequence[str] | None = None) -> pd.DataFrame:
+    """Keep only the columns the H5 blocks need, and store them compactly.
+
+    Raw deposit columns (x, y, z, ETPC, dirX/Y/Z, strings, ...) are not needed after
+    labeling. Continuous columns become float32, which is what the H5 files store
+    anyway, so the written blocks are unchanged. E0 and weight stay float64 because
+    they are written to the block meta at that precision.
+    """
+    float32_cols = ["detector_R", "detector_Z", "detector_z_center", *POSITION_HEADERS, *DIRECTION_HEADERS]
+    float64_cols = ["E0", "weight"]
+    int32_cols = [TARGET_COLUMN, "shell_index", "fidelity"]
+    int64_cols = [EVENT_ID_COLUMN, "original_event_id"]
+
+    data: dict[str, object] = {}
+    for cols, dtype in ((int64_cols, np.int64), (int32_cols, np.int32), (float32_cols, np.float32), (float64_cols, np.float64)):
+        for col in cols:
+            if col in events.columns and col not in data:
+                data[col] = events[col].to_numpy(dtype=dtype)
+    if "source_file" in events.columns:
+        values = events["source_file"].astype(str)
+        data["source_file"] = (
+            pd.Categorical(values, categories=list(source_categories))
+            if source_categories is not None
+            else values.astype("category")
+        )
+    return pd.DataFrame(data)
+
+def split_hf_training_validation_indices(
     events: pd.DataFrame,
     *,
     validation_fraction: float,
     random_seed: int,
-) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Keep every LF event for training and split on HF events
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Index version of the LF/HF split: returns row positions into ``events`` instead of copies.
 
-    Fidelity read from file manifest"""
+    Keeps every LF event for training and splits HF events with the same seeded
+    permutation as before, so each pool holds exactly the same rows in the same order.
+    Fidelity is read from the file manifest.
+    """
     if "fidelity" not in events.columns:
         raise ValueError("Events are missing the fidelity column")
-    events = events.copy()
-    events["fidelity"] = _validate_fidelity_series(events["fidelity"], context="Prepared events")
+    fidelity = _validate_fidelity_series(events["fidelity"], context="Prepared events").to_numpy()
     if not 0.0 < float(validation_fraction) < 1.0:
         raise ValueError(f"Validation fraction must be between 0 and 1")
 
-    lf_training = events[events["fidelity"] == 0].copy()
-    hf_events = events[events["fidelity"] == 1].copy().reset_index(drop=True)
-    if hf_events.empty:
+    lf_rows = np.flatnonzero(fidelity == 0)
+    hf_rows = np.flatnonzero(fidelity == 1)
+    if hf_rows.size == 0:
         raise ValueError("No HF events were found")
 
-    n_hf = len(hf_events)
+    n_hf = int(hf_rows.size)
     n_validation = int(round(n_hf * float(validation_fraction)))
     if n_hf < 2:
         raise ValueError(f"At least two HF points required")
@@ -507,18 +625,58 @@ def split_hf_training_validation(
 
     rng = np.random.default_rng(int(random_seed))
     order = rng.permutation(n_hf)
-    validation_idx = order[:n_validation]
-    training_idx = order[n_validation:]
+    hf_validation_rows = hf_rows[order[:n_validation]]
+    hf_training_rows = hf_rows[order[n_validation:]]
 
-    hf_training = hf_events.iloc[training_idx].copy().reset_index(drop=True)
-    hf_validation = hf_events.iloc[validation_idx].copy().reset_index(drop=True)
-    lf_training = lf_training.reset_index(drop=True)
+    print(f"[split] LF training (fidelity=0): {len(lf_rows):,}")
+    print(f"[split] HF training (fidelity=1): {len(hf_training_rows):,}")
+    print(f"[split] HF validation (fidelity=1): {len(hf_validation_rows):,} ({validation_fraction:.2%} requested)")
 
-    print(f"[split] LF training (fidelity=0): {len(lf_training):,}")
-    print(f"[split] HF training (fidelity=1): {len(hf_training):,}")
-    print(f"[split] HF validation (fidelity=1): {len(hf_validation):,} ({validation_fraction:.2%} requested)")
+    return lf_rows, hf_training_rows, hf_validation_rows
 
-    return lf_training, hf_training, hf_validation
+def split_hf_training_validation(
+    events: pd.DataFrame,
+    *,
+    validation_fraction: float,
+    random_seed: int,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Keep every LF event for training and split on HF events (returns DataFrame copies).
+
+    Kept for notebooks; the preparation pipeline uses the index version above to avoid the copies.
+    """
+    lf_rows, hf_training_rows, hf_validation_rows = split_hf_training_validation_indices(
+        events, validation_fraction=validation_fraction, random_seed=random_seed,
+    )
+    return (
+        events.iloc[lf_rows].reset_index(drop=True),
+        events.iloc[hf_training_rows].reset_index(drop=True),
+        events.iloc[hf_validation_rows].reset_index(drop=True),
+    )
+
+def plan_pool_blocks(n_rows: int, *, block_size: int) -> tuple[list[tuple[int, int]], int]:
+    """Block boundaries (start, end) and leftover rows, using the same rule as split_pool_into_blocks.
+
+    floor(n_rows / block_size) near-equal blocks, remainder spread so sizes differ by at most one.
+    """
+    if block_size <= 0:
+        raise ValueError("block_size must be positive.")
+    num_blocks = int(n_rows) // int(block_size)
+    if num_blocks == 0:
+        return [], int(n_rows)
+    base_size = int(n_rows) // num_blocks
+    remainder = int(n_rows) % num_blocks
+    plan: list[tuple[int, int]] = []
+    start = 0
+    for block_index in range(num_blocks):
+        end = start + base_size + (1 if block_index < remainder else 0)
+        plan.append((start, end))
+        start = end
+    return plan, int(n_rows) - start
+
+def iter_pool_blocks(table: pd.DataFrame, rows: np.ndarray, plan: Sequence[tuple[int, int]]) -> Iterator[pd.DataFrame]:
+    """Yield one block at a time, gathered from the shared table by row position."""
+    for start, end in plan:
+        yield table.iloc[rows[start:end]].reset_index(drop=True)
 
 def write_h5_class_block(
     *,
@@ -570,7 +728,7 @@ def write_h5_class_block(
 
 def write_h5_all_class_blocks(
     *,
-    blocks: Sequence[pd.DataFrame],
+    blocks: Iterable[pd.DataFrame],
     output_dir: Path,
     split_name: str,
     file_prefix: str,
@@ -628,6 +786,10 @@ def write_h5_all_class_blocks(
             "detector_Z": block_df["detector_Z"].to_numpy(dtype=np.float32),
             "detector_z_center": block_df["detector_z_center"].to_numpy(dtype=np.float32),
         }
+        if "E0" in block_df.columns:
+            meta["E0"] = block_df["E0"].to_numpy(dtype=np.float64)
+        if "weight" in block_df.columns:
+            meta["weight"] = block_df["weight"].to_numpy(dtype=np.float64)
 
         output_path = output_dir / f"{file_prefix}_block{block_index:04d}_event_classes.h5"
         write_h5_class_block(
@@ -660,9 +822,12 @@ def write_h5_all_class_blocks(
 
     return pd.DataFrame.from_records(records)
 
-def prepare_shell_cnp_data(config: PreparationConfig, *, manifest_name: str = MANIFEST_NAME) -> PreparationResult:
-    """Run the existing raw-event -> shell-labelled HDF5 preparation pipeline."""
+def prepare_shell_cnp_data(config: PreparationConfig | str | Path, *, manifest_name: str | None = None, verbose: bool = False) -> PreparationResult:
+    """Run the raw-event -> shell-labelled HDF5 preparation pipeline."""
+    if isinstance(config, (str, Path)):
+        config = build_config(config)
     config.validate()
+    manifest_name = config.manifest_name if manifest_name is None else str(manifest_name)
     validation_fraction = config.split.validation_fraction
     total_start = time.perf_counter()
 
@@ -685,6 +850,7 @@ def prepare_shell_cnp_data(config: PreparationConfig, *, manifest_name: str = MA
 
     files_loaded: list[Path] = []
     labeled_event_parts: list[pd.DataFrame] = []
+    source_categories = [str(name) for name in input_manifest["filename"]]
     shell_table_parts: list[pd.DataFrame] = []
     total_events_loaded = 0
 
@@ -704,6 +870,7 @@ def prepare_shell_cnp_data(config: PreparationConfig, *, manifest_name: str = MA
         events = load_event_file(
             data_path,
             max_rows=config.file_load.max_rows_per_file,
+            extra_columns=SIM_INPUT_COLUMNS,
         )
         finish_stage(stage_start, f"Loaded {len(events):,} rows")
 
@@ -742,14 +909,15 @@ def prepare_shell_cnp_data(config: PreparationConfig, *, manifest_name: str = MA
         labeled_events = assign_shell_labels_for_file(
             events=events,
             shell_table_df=shell_table_df,
-            phi_headers=PHI_HEADERS,
+            phi_headers=shell_cfg.phi_headers,
+            z_center=z_center,
         )
         finish_stage(
             stage_start,
             f"Assigned shells for {len(labeled_events):,}/{len(events):,} events",
         )
 
-        labeled_event_parts.append(labeled_events)
+        labeled_event_parts.append(compact_shell_events(labeled_events, source_categories=source_categories))
         del events, labeled_events, shell_table_df
 
     stage_start = log_stage("Concatenating labeled events across all detector geometries")
@@ -757,6 +925,7 @@ def prepare_shell_cnp_data(config: PreparationConfig, *, manifest_name: str = MA
         raise RuntimeError("No labeled events were produced from the manifest.")
 
     all_events = pd.concat(labeled_event_parts, ignore_index=True, sort=False)
+    labeled_event_parts.clear()  # release the per-file tables now that they are in all_events
     all_events["mixed_event_index"] = np.arange(len(all_events), dtype=np.int64)
     all_events[EVENT_ID_COLUMN] = all_events["mixed_event_index"]
     all_events["fidelity"] = _validate_fidelity_series(
@@ -769,7 +938,7 @@ def prepare_shell_cnp_data(config: PreparationConfig, *, manifest_name: str = MA
     )
 
     stage_start = log_stage("Splitting only high-fidelity events for validation")
-    lf_training_pool, hf_training_pool, hf_validation_pool = split_hf_training_validation(
+    lf_training_rows, hf_training_rows, hf_validation_rows = split_hf_training_validation_indices(
         all_events,
         validation_fraction=validation_fraction,
         random_seed=config.split.random_seed,
@@ -786,64 +955,46 @@ def prepare_shell_cnp_data(config: PreparationConfig, *, manifest_name: str = MA
     )
 
     pool_specs = (
-        (
-            "LF training",
-            lf_training_pool,
-            output_dir / "training" / "lf",
-            "training",
-            "lf",
-            config.sampling.lf_block_size,
-        ),
-        (
-            "HF training",
-            hf_training_pool,
-            output_dir / "training" / "hf",
-            "training",
-            "hf",
-            config.sampling.hf_block_size,
-        ),
-        (
-            "HF validation",
-            hf_validation_pool,
-            output_dir / "validation" / "hf",
-            "validation",
-            "hf",
-            validation_block_size,
-        ),
+        ("LF training", lf_training_rows, output_dir / "training" / "lf", "training", "lf", config.sampling.lf_block_size),
+        ("HF training", hf_training_rows, output_dir / "training" / "hf", "training", "hf", config.sampling.hf_block_size),
+        ("HF validation", hf_validation_rows, output_dir / "validation" / "hf", "validation", "hf", validation_block_size),
     )
 
     manifest_parts: list[pd.DataFrame] = []
     block_summaries: dict[str, dict[str, int | tuple[int, int]]] = {}
 
-    for label, pool_df, pool_output_dir, split_name, file_prefix, block_size in pool_specs:
+    for label, pool_rows, pool_output_dir, split_name, file_prefix, block_size in pool_specs:
         stage_start = log_stage(f"Writing {label} event-class H5 blocks")
-        block_result = split_pool_into_blocks(pool_df, block_size=block_size)
-        blocks = list(block_result.blocks)
+        plan, leftover_rows = plan_pool_blocks(len(pool_rows), block_size=block_size)
 
         block_manifest = write_h5_all_class_blocks(
-            blocks=blocks,
+            blocks=iter_pool_blocks(all_events, pool_rows, plan),
             output_dir=pool_output_dir,
             split_name=split_name,
             file_prefix=file_prefix,
             theta_headers=THETA_HEADERS,
-            phi_headers=PHI_HEADERS,
+            phi_headers=config.shell.phi_headers,
             n_shells=config.shell.n_shells,
         )
         if not block_manifest.empty:
             manifest_parts.append(block_manifest)
 
+        sizes = [end - start for start, end in plan]
         block_summaries[label] = {
-            "block_count": int(len(blocks)),
-            "size_range": block_range(blocks),
-            "leftover_rows": int(block_result.leftover_rows),
+            "block_count": int(len(plan)),
+            "size_range": (int(min(sizes)), int(max(sizes))) if sizes else (0, 0),
+            "leftover_rows": int(leftover_rows),
         }
         finish_stage(stage_start, f"{len(block_manifest)} {label} blocks written")
 
     stage_start = log_stage("Writing pool tables and manifests")
-    save_dataframe(all_events, output_dir / "processed_all_events", output_format)
-    save_dataframe(lf_training_pool, output_dir / "lf_training_pool", output_format)
-    save_dataframe(hf_training_pool, output_dir / "hf_training_pool", output_format)
-    save_dataframe(hf_validation_pool, output_dir / "hf_validation_pool", output_format)
+    if verbose:
+        save_dataframe(all_events, output_dir / "processed_all_events", output_format)
+        save_dataframe(all_events.iloc[lf_training_rows].reset_index(drop=True), output_dir / "lf_training_pool", output_format)
+        save_dataframe(all_events.iloc[hf_training_rows].reset_index(drop=True), output_dir / "hf_training_pool", output_format)
+        save_dataframe(all_events.iloc[hf_validation_rows].reset_index(drop=True), output_dir / "hf_validation_pool", output_format)
+    else:
+        print(f"Verbose mode off. Skipping writing of perpared events and training pools")
 
     if shell_table_parts:
         shell_table_by_theta = pd.concat(shell_table_parts, ignore_index=True, sort=False)
@@ -871,9 +1022,9 @@ def prepare_shell_cnp_data(config: PreparationConfig, *, manifest_name: str = MA
     print_summary(
         files_loaded=files_loaded,
         total_events_loaded=total_events_loaded,
-        lf_training_pool=lf_training_pool,
-        hf_training_pool=hf_training_pool,
-        hf_validation_pool=hf_validation_pool,
+        lf_training_pool=lf_training_rows,
+        hf_training_pool=hf_training_rows,
+        hf_validation_pool=hf_validation_rows,
         block_summaries=block_summaries,
         shell_cfg=config.shell,
         validation_fraction=validation_fraction,
@@ -976,7 +1127,7 @@ class ShellH5EventPool:
     Read shell HDF5 blocks and write to CNP (x,y) batches
 
     CNP sees:
-        x = concat(theta, phi)
+        x = [scaled geometry, fractional source position, source direction, E0 / E0_REF]
         y = target_shell
 
     Does not pass shell knowledge to CNP
@@ -995,6 +1146,7 @@ class ShellH5EventPool:
         self.theta_headers = list(theta_headers)
         self.phi_headers = list(phi_headers)
         self.n_shells = int(n_shells)
+        self.n_classes = self.n_shells
         self.rng = np.random.default_rng(seed)
         self.cache_files = bool(cache_files)
 
@@ -1048,7 +1200,10 @@ class ShellH5EventPool:
             if theta.shape[1] != len(self.theta_headers):
                 raise ValueError(f"{file_path.name}: theta dim/header mismatch. Expected {len(self.theta_headers)} columns {self.theta_headers}, got {theta.shape}")
             if phi.shape[1] != len(self.phi_headers):
-                raise ValueError(f"{file_path.name}: phi dim/header mismatch. Expected {len(self.phi_headers)} columns {self.phi_headers}, got {phi.shape}")
+                raise ValueError(
+                    f"{file_path.name}: phi dim/header mismatch. Expected {len(self.phi_headers)} columns {self.phi_headers}, got {phi.shape}. "
+                    "Re-run data preparation to regenerate the HDF5 blocks."
+                )
 
             if len(target_shell):
                 y_min = int(target_shell.min())
@@ -1064,7 +1219,10 @@ class ShellH5EventPool:
             if "phi_labels" in f:
                 labels = self._decode_labels(np.asarray(f["phi_labels"]))
                 if labels != self.phi_headers:
-                    raise ValueError(f"Phi labels mismatch in {file_path.name}. Expected {self.phi_headers}, got {labels}")
+                    raise ValueError(
+                        f"Phi labels mismatch in {file_path.name}. Expected {self.phi_headers}, got {labels}. "
+                        "Re-run data preparation to regenerate the HDF5 blocks."
+                    )
 
             if "target_headers" in f:
                 labels = self._decode_labels(np.asarray(f["target_headers"]))
@@ -1080,7 +1238,17 @@ class ShellH5EventPool:
                 raise ValueError(f"{file_path.name}: fidelity has {len(fidelity)} values for {len(target_shell)} events")
             meta["fidelity"] = _validate_fidelity_series(fidelity, context=f"{file_path.name} meta/fidelity",).to_numpy(dtype=np.int32)
 
-            x = np.concatenate([theta, phi], axis=1).astype(np.float32)
+            # Geometry and source position go through the generic CNP feature builder; the
+            # source direction and E0 are appended afterwards (already O(1) after scaling).
+            n_pos = len(POSITION_HEADERS)
+            if self.phi_headers[:n_pos] != POSITION_HEADERS:
+                raise ValueError(f"phi_headers must start with {POSITION_HEADERS}, got {self.phi_headers}")
+            x = cnp.build_cnp_features(theta, phi[:, :n_pos], r_ref=2200.0, z_ref=2200.0)
+            if phi.shape[1] > n_pos:
+                x = np.concatenate(
+                    [x, scale_extra_inputs(phi[:, n_pos:], self.phi_headers[n_pos:])],
+                    axis=1,
+                ).astype(np.float32)
 
         result = (x, target_shell, meta)
         if self.cache_files:
@@ -1295,7 +1463,7 @@ def build_shell_cnp_providers(
 # MF-GP
 # -----------------------------------------------------------------------------
 
-@dataclass(slots=True)
+@dataclass
 class ShellMFGPValidationData:
     """Shell-specific held-out data converted to generic MF-GP validation inputs."""
 
@@ -1513,10 +1681,16 @@ def run_shell_cnp_training(shell_config_path: str | Path, cnp_config_path: str |
 
     prepared_dir = Path(shell_raw["data"]["output_dir"])
     n_shells = int(shell_cfg.get("n_shells", 100))
+    scale_power = float(shell_cfg.get("scale_power", 1.0 / 3.0))
+
+    shells_for_names = ShellConfig(n_shells=n_shells, scale_power=scale_power)
+    shells_for_names.validate()
+    phi_headers = shells_for_names.phi_headers
 
     providers = build_shell_cnp_providers(
         prepared_dir=prepared_dir,
         n_shells=n_shells,
+        phi_headers=phi_headers,
         files_per_batch_train=int(provider_cfg.get("files_per_batch_train", 32)),
         files_per_batch_validation=None if provider_cfg.get("files_per_batch_validation") is None else int(provider_cfg["files_per_batch_validation"]),
         seed=int(run_cfg.get("seed", 42)),
@@ -1548,7 +1722,7 @@ def run_shell_cnp_training(shell_config_path: str | Path, cnp_config_path: str |
         epoch_batches_fn=providers.epoch_batches_fn if bool(training_cfg.get("use_full_epochs", False)) else None,
         inference_context_fn=providers.inference_context_fn,
         loss_fn=loss_fn,
-        n_classes=n_shells,
+        n_classes=shells_for_names.n_classes,
         out_dir=Path(run_cfg.get("output_dir", "cnp_outputs")),
         version=str(run_cfg.get("version", "default")),
         epochs=int(training_cfg.get("epochs", 15)),
@@ -1566,14 +1740,64 @@ def run_shell_cnp_training(shell_config_path: str | Path, cnp_config_path: str |
         monitor_every=int(training_cfg.get("monitor_every", 1000)),
         seed=int(run_cfg.get("seed", 42)),
         device=device,
-        input_names=[*THETA_HEADERS, *PHI_HEADERS],
+        input_names=[*THETA_HEADERS, *phi_headers],
         class_names=[f"shell_{i}" for i in range(1, n_shells + 1)],
         checkpoint_metadata={
             "distribution": "position_shells",
             "n_shells": n_shells,
-            "scale_power": float(shell_cfg.get("scale_power", 1.0 / 3.0)),
+            "n_classes": shells_for_names.n_classes,
+            "scale_power": scale_power,
+            "phi_headers": list(phi_headers),
+            "e0_ref": float(E0_REF),
         },
+        warmup_steps=int(training_cfg.get("warmup_steps", 0)),
+        warmup_pool_size=int(training_cfg.get("warmup_pool_size", 8)),
     )
+
+def check_checkpoint_inputs(
+    model_path: str | Path,
+    *,
+    phi_headers: Sequence[str],
+    n_shells: int,
+    theta_headers: Sequence[str] = THETA_HEADERS,
+) -> dict:
+    """Fail early if a CNP checkpoint was trained on different inputs than the prepared data.
+
+    Checkpoints written before the direction/E0 inputs existed have a 4-column
+    input and cannot be used with the current blocks, so they are rejected
+    with a message that says to retrain instead of a tensor shape error.
+    """
+    import torch
+
+    ckpt = torch.load(Path(model_path), map_location="cpu")
+    expected_names = [*theta_headers, *phi_headers]
+    # build_cnp_features turns geometry plus source position into 4 columns; the extra inputs are appended.
+    expected_x_dim = 4 + (len(phi_headers) - len(POSITION_HEADERS))
+
+    problems: list[str] = []
+    names = ckpt.get("input_names")
+    if names is not None and list(names) != expected_names:
+        problems.append(f"input_names: checkpoint has {list(names)}, data has {expected_names}")
+    if int(ckpt.get("x_dim", expected_x_dim)) != expected_x_dim:
+        problems.append(f"x_dim: checkpoint has {ckpt.get('x_dim')}, data has {expected_x_dim}")
+    if int(ckpt.get("n_classes", n_shells)) != int(n_shells):
+        problems.append(f"n_classes: checkpoint has {ckpt.get('n_classes')}, config has {n_shells}")
+
+    metadata = ckpt.get("metadata", {}) or {}
+    if "phi_headers" in metadata and list(metadata["phi_headers"]) != list(phi_headers):
+        problems.append(f"phi_headers: checkpoint has {list(metadata['phi_headers'])}, data has {list(phi_headers)}")
+    if "e0_ref" in metadata and not np.isclose(float(metadata["e0_ref"]), float(E0_REF)):
+        problems.append(f"e0_ref: checkpoint has {metadata['e0_ref']}, code has {E0_REF}")
+    if metadata.get("distribution", "position_shells") != "position_shells":
+        problems.append(f"distribution: checkpoint is {metadata.get('distribution')!r}, expected 'position_shells'")
+
+    if problems:
+        raise ValueError(
+            f"CNP checkpoint {Path(model_path).name} does not match the prepared shell data:\n  "
+            + "\n  ".join(problems)
+            + "\nRetrain the CNP on the current blocks (or point to a matching checkpoint)."
+        )
+    return metadata
 
 def run_shell_cnp_prediction(
     shell_config_path: str | Path,
@@ -1602,10 +1826,11 @@ def run_shell_cnp_prediction(
     else:
         raise ValueError("split must be either 'training' or 'validation'")
 
+    phi_headers = ShellConfig(n_shells=n_shells).phi_headers
     pool = ShellH5EventPool(
         pool_dir,
         theta_headers=THETA_HEADERS,
-        phi_headers=PHI_HEADERS,
+        phi_headers=phi_headers,
         n_shells=n_shells,
         seed=int(run_cfg.get("seed", 42)),
         cache_files=False,
@@ -1624,6 +1849,7 @@ def run_shell_cnp_prediction(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     if not model_path.exists():
         raise FileNotFoundError(f"CNP model does not exist: {model_path}")
+    check_checkpoint_inputs(model_path, phi_headers=phi_headers, n_shells=n_shells)
 
     device = run_cfg.get("device", "auto")
     if device == "auto":
@@ -1660,6 +1886,13 @@ def run_shell_cnp_prediction(
         detector_R = _prediction_meta_array(meta, "detector_R", n_events, file_path=file_path).astype(float)
         detector_Z = _prediction_meta_array(meta, "detector_Z", n_events, file_path=file_path).astype(float)
         detector_z_center = _prediction_meta_array(meta, "detector_z_center", n_events, file_path=file_path).astype(float)
+        event_weight = (
+            _prediction_meta_array(meta, "weight", n_events, file_path=file_path).astype(float)
+            if "weight" in meta
+            else np.ones(n_events, dtype=float)
+        )
+        if not np.isfinite(event_weight).all() or np.any(event_weight <= 0):
+            raise ValueError(f"{file_path.name}: event weights must be finite and positive")
 
         group_data = pd.DataFrame({
             "split_name": split_name,
@@ -1679,16 +1912,19 @@ def run_shell_cnp_prediction(
             if group_key not in accumulators:
                 accumulators[group_key] = {
                     "n_samples": 0,
+                    "weight_sum": 0.0,
                     "probability_sum": np.zeros(n_shells, dtype=np.float64),
                     "uncertainty_sq_sum": np.zeros(n_shells, dtype=np.float64),
                     "truth_count": np.zeros(n_shells, dtype=np.float64),
                 }
 
             state = accumulators[group_key]
+            w = event_weight[indices]
             state["n_samples"] += len(indices)
-            state["probability_sum"] += probabilities[indices].sum(axis=0)
-            state["uncertainty_sq_sum"] += np.square(uncertainties[indices]).sum(axis=0)
-            state["truth_count"] += np.bincount(true_shell[indices], minlength=n_shells)
+            state["weight_sum"] += float(w.sum())
+            state["probability_sum"] += (w[:, None] * probabilities[indices]).sum(axis=0)
+            state["uncertainty_sq_sum"] += (w[:, None] * np.square(uncertainties[indices])).sum(axis=0)
+            state["truth_count"] += np.bincount(true_shell[indices], weights=w, minlength=n_shells)
 
         total_events += n_events
 
@@ -1700,9 +1936,12 @@ def run_shell_cnp_prediction(
         if n_samples <= 0:
             continue
 
-        y_cnp = state["probability_sum"] / n_samples
-        y_cnp_err = np.sqrt(state["uncertainty_sq_sum"] / n_samples)
-        y_raw = state["truth_count"] / n_samples
+        # Event-weighted means. With unit weights these reduce exactly to the plain
+        # per-event averages (y_cnp_err is the weighted RMS of the per-event uncertainty).
+        weight_sum = float(state["weight_sum"])
+        y_cnp = state["probability_sum"] / weight_sum
+        y_cnp_err = np.sqrt(state["uncertainty_sq_sum"] / weight_sum)
+        y_raw = state["truth_count"] / weight_sum
 
         for class_index in range(n_shells):
             rows.append({
