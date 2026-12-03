@@ -9,46 +9,58 @@ from root_to_csv import cluster_lxe_csv
 """ 
 Geometry configurations in mm
 
-(radius, half_height, num_events, fidelity)
+(radius, half_height, num_events, fidelity, holdout)
 
 Fidelity
-0: LF ~ 5,000 run events (~2k clusters)
-1: HF ~ 1,000,000 run events (~420k clusters)
+0: LF ~ 50,000 run events
+1: HF ~ 1,500,000 run events
+
+Sets
+LF train:   100 geometries, fidelity 0
+HF train:    20 geometries, fidelity 1
+HF holdout:  10 geometries, fidelity 1, written to <output>/holdout/ so they never enter a training manifest
 """
-n_points_lf = 200
-n_points_hf = 50
-r_min, r_max = 100, 2000
-z_min, z_max = 100, 2000
+n_points_lf = 100
+n_points_hf = 20
+n_points_holdout = 10
+mass_min, mass_max = 55, 85            # tonnes of LXe
+aspect_min, aspect_max = 0.7, 1.4      # half_height / radius
+density = 2.953                        # tonnes per m^3
 energycut = 0.05
 
 fig, ax = plt.subplots()
 all_points = []
-for i, n_points in enumerate([n_points_lf, n_points_hf]):
-    sampler = qmc.LatinHypercube(d=2, seed=42+i)
+# (number of points, plot color, label, fidelity, run events, holdout flag)
+sets = [(n_points_lf, 'blue', 'LF train', 0, 5e4, 0),
+        (n_points_hf, 'red', 'HF train', 1, 1.5e6, 0),
+        (n_points_holdout, 'black', 'HF holdout', 1, 1.5e6, 1)]
+for i, (n_points, color, label, fidelity, n_events, holdout) in enumerate(sets):
+    # base seed 44 (was 42) keeps every holdout geometry at least 0.03 (in the unit design box) from any training one
+    sampler = qmc.LatinHypercube(d=2, seed=44+i)
     sample = sampler.random(n=n_points)
 
-    # define constants per run
-    if i == 0:
-        color, fidelity, n_events = 'blue', 0, 5e3
-    else:
-        color, fidelity, n_events = 'red', 1, 1e6
-   
-    # Convert [0, 1) samples to inclusive integer ranges
-    r = r_min + np.floor(sample[:, 0] * (r_max - r_min + 1)).astype(int)
-    z = z_min + np.floor(sample[:, 1] * (z_max - z_min + 1)).astype(int)    
+    # Convert [0, 1) samples to mass (linear) and aspect ratio (log), then to radius and half-height in mm
+    mass = mass_min + sample[:, 0] * (mass_max - mass_min)
+    aspect = np.exp(np.log(aspect_min) + sample[:, 1] * (np.log(aspect_max) - np.log(aspect_min)))
+    r_float = (mass / density * 1e9 / (2 * np.pi * aspect)) ** (1 / 3)
+    r = np.rint(r_float).astype(int)
+    z = np.rint(aspect * r_float).astype(int)
     points = np.column_stack((r, z, 
                               np.full(n_points, n_events), 
-                              np.full(n_points, fidelity)
+                              np.full(n_points, fidelity),
+                              np.full(n_points, holdout)
                              ))
     all_points.append(points)
-    ax.scatter(points[:, 0], points[:, 1], color=color, label=f"Fidelity {fidelity}")
+    ax.scatter(points[:, 0], points[:, 1], color=color, label=label)
 
 # Finish building geometries and plot
 geometries = np.vstack(all_points)
+if len({(g[0], g[1]) for g in geometries}) != len(geometries):
+    raise RuntimeError("Two geometries have the same radius and half-height")
 ax.set_xlabel("Radius (mm)")
 ax.set_ylabel("Half-Height (mm)")
 ax.legend()
-fig.savefig("./points_plot.png")
+fig.savefig("./points_plot_band.png")
 
 # Build up input Arguments
 parser = argparse.ArgumentParser(
@@ -94,13 +106,16 @@ else:
     output_dir = Path(args.output).resolve()
 output_dir.mkdir(parents=True, exist_ok=True)
 
-for radius, halfheight, nevents, fidelity in geometries:
+for i, (radius, halfheight, nevents, fidelity, holdout) in enumerate(geometries):
     radius = int(radius)
     halfheight = int(halfheight)
     nevents = int(nevents)
     fidelity = int(fidelity)
+    holdout = int(holdout)
+    # Each run gets its own random seeds so no two geometries share a random stream
+    seed1, seed2 = (int(x) & 0x7FFFFFFF or 1 for x in np.random.SeedSequence(2026, spawn_key=(i,)).generate_state(2))
     
-    print(f"\n=== Running R={radius}mm H={halfheight}mm events={nevents} fidelity={fidelity} ===")
+    print(f"\n=== Running R={radius}mm H={halfheight}mm events={nevents} fidelity={fidelity} holdout={holdout} ===")
     
     # Write run.mac
     mac_content = f"""
@@ -113,6 +128,7 @@ for radius, halfheight, nevents, fidelity in geometries:
 /generator/mode lines
 /generator/spectrumFile ../line_tables/Bi214_lines.txt
 /run/reinitializeGeometry
+/random/setSeeds {seed1} {seed2}
 /run/beamOn {nevents}
 """
     # Setup runtime and root files/output path
@@ -121,7 +137,9 @@ for radius, halfheight, nevents, fidelity in geometries:
     mac_path.write_text(mac_content)
     root_file = runtime / "LXe_output.root"
     if root_file.exists(): root_file.unlink()
-    output_file = output_dir / f"R{radius}_H{halfheight}_F{fidelity}.csv"
+    set_dir = output_dir / "holdout" if holdout else output_dir
+    set_dir.mkdir(parents=True, exist_ok=True)
+    output_file = set_dir / f"R{radius}_H{halfheight}_F{fidelity}.csv"
     
     # Run simulation
     subprocess.run([str(executable), "run_sweep.mac"], cwd=runtime, check=True)
@@ -129,6 +147,6 @@ for radius, halfheight, nevents, fidelity in geometries:
     # Convert to CSV
     cluster_lxe_csv(root_file, output_file, write_meta=False)
     
-    print(f"Done: {output_file.name} saved to {output_dir}")
+    print(f"Done: {output_file.name} saved to {set_dir}")
 
 print("\n=== Sweep complete ===")

@@ -1,11 +1,12 @@
 
 /run/initialize
-/detector/radius 1783 mm
-/detector/halfHeight 1516 mm
+/detector/radius 1725 mm
+/detector/halfHeight 1356 mm
 /detector/energyCut 0.05 keV
-/generator/radius 1783 mm
-/generator/halfHeight 1516 mm
+/generator/radius 1725 mm
+/generator/halfHeight 1356 mm
 /generator/mode lines
 /generator/spectrumFile ../line_tables/Bi214_lines.txt
 /run/reinitializeGeometry
-/run/beamOn 1000000
+/random/setSeeds 712414714 1408987905
+/run/beamOn 1500000
