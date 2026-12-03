@@ -1,4 +1,4 @@
-# CNP settings for this target. Files are written to outputs/<run>/<target>/cnp/.
+# CNP settings for the energy target.
 
 [run]
 seed = 42

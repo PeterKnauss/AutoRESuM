@@ -1,3 +1,5 @@
+"""Two-fidelity autoregressive Gaussian process (MF-GP): training, prediction and metrics."""
+
 from __future__ import annotations
 
 import json
@@ -293,7 +295,7 @@ def regression_metrics(
     mean: np.ndarray,
     std: np.ndarray,
 ) -> dict[str, float]:
-    """Metrics for measuring capability of MFGP"""
+    """RMSE, MAE, R², bias, pull statistics and 1/2/3-sigma coverage."""
     y_true = np.asarray(y_true, dtype=float).reshape(-1)
     y_pred = np.asarray(y_pred, dtype=float).reshape(-1)
     mean = np.asarray(mean, dtype=float).reshape(-1)
@@ -460,10 +462,7 @@ def run_mfgp_training(
     output_dir: str | Path | None = None,
     version: str | None = None,
 ) -> MFGPTrainResult:
-    """Train one generic two-level autoregressive MF-GP in linear target space.
-
-    output_dir / version override [run] output_dir / version in the config.
-    """
+    """Train the two-level autoregressive MF-GP and save it. output_dir and version override the config's [run] values."""
 
     raw = load_config(config_path)
 

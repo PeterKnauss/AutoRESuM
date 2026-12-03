@@ -1,6 +1,4 @@
-"""
-Functions for pipeline utility and timing
-"""
+"""Timestamped stage logging."""
 from __future__ import annotations
 
 import time

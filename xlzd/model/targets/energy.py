@@ -1,12 +1,4 @@
-"""Energy target: label each event by the energy it deposits inside an inner (fiducial) volume.
-
-CNP:   (geometry, source position, direction, E0) -> P(inner-volume energy bin)   ordered classes
-MF-GP: geometry -> P(inner-volume energy inside the ROI target_energy ± target_half_width)
-
-Stages (each takes a Run and reads configs/energy/*.toml):
-    prepare(run) -> train_cnp(run) -> predict_cnp(run, split) -> train_mfgp(run) -> validate_mfgp(run)
-    predict_holdout(run)
-"""
+"""Energy target: the CNP learns each event's energy inside the inner volume. The MF-GP learns P(energy in ROI) per geometry."""
 from __future__ import annotations
 
 import shutil
@@ -252,7 +244,7 @@ def build_energy_config_for_manifest_row(row: pd.Series, base_energy_cfg: Energy
     return cfg
 
 # -----------------------------------------------------------------------------
-# Data conversion
+# Labelling
 
 def fiducial_dimensions(energy_cfg: EnergyConfig) -> tuple[float, float]:
     """Return the radius and half-height of the configured fiducial volume."""
@@ -407,13 +399,7 @@ def assign_energy_bins_for_file(*, events: pd.DataFrame, energy_cfg: EnergyConfi
     block = build_energy_event_block(block_df=events, energy_cfg=energy_cfg, feature_columns=phi_headers, keep_event_data=True)
     return block.valid_events.reset_index(drop=True)
 def compact_energy_events(events: pd.DataFrame, *, source_categories: Sequence[str] | None = None) -> pd.DataFrame:
-    """Keep only the columns the H5 blocks need, and store them compactly.
-
-    Intermediate columns (raw positions and direction cosines, s_z_signed, ...) are not needed
-    after the features are built. Continuous geometry and input columns become float32, which is
-    what the H5 files store anyway, so the written blocks are unchanged. Energies, E0 and weight
-    stay float64 because they are written to the block meta at that precision.
-    """
+    """Keep only the columns the HDF5 blocks need, in compact dtypes."""
     float32_cols = ['detector_R', 'detector_Z', 'detector_z_center', 'fiducial_R', 'fiducial_Z', 'inner_fraction', *POSITION_HEADERS, *DIRECTION_HEADERS]
     float64_cols = ['E0', 'weight', FIDUCIAL_ENERGY_COLUMN, TOTAL_ENERGY_COLUMN]
     int32_cols = [TARGET_COLUMN, 'fidelity', 'n_inner_hits', 'n_outer_hits', 'n_total_hits', 'source_total_inner_hits', 'source_total_outer_hits', 'source_total_hits']
@@ -665,7 +651,7 @@ def _reset_dir(path: Path, label: str) -> None:
         finish_stage(stage_start, f'Removed previous {label}')
     path.mkdir(parents=True, exist_ok=True)
 def prepare_energy_cnp_data(config: PreparationConfig, *, verbose: bool = False) -> PreparationResult:
-    """Run raw-data conversion, splitting, and HDF5 preparation."""
+    """Label, split and write the energy training and validation HDF5 blocks."""
     config.validate()
     validation_fraction = config.split.validation_fraction
     total_start = time.perf_counter()
@@ -1140,7 +1126,7 @@ def build_energy_mfgp_validation_data(cnp_prediction_path: str | Path, *, iterat
     return EnergyMFGPValidationData(x=validation[THETA_HEADERS].to_numpy(dtype=float), y_true=validation['y_true'].to_numpy(dtype=float), frame=validation, input_names=list(THETA_HEADERS))
 
 # -----------------------------------------------------------------------------
-# Runners (explicit paths and loaded config dicts)
+# Runners
 
 def _class_names(bin_cfg: EnergyConfig) -> list[str]:
     edges = bin_cfg.bin_edges
@@ -1353,7 +1339,7 @@ def predict_energy_mfgp(cnp_prediction_path: Path, mfgp_raw: dict, *, model_path
     return result
 
 # -----------------------------------------------------------------------------
-# Stages: what the notebooks call. Each reads configs/energy/*.toml and writes under outputs/<run>/energy/.
+# Stages (called by the notebooks)
 
 def paths(run: Run) -> TargetPaths:
     return run.target(TARGET)
@@ -1386,11 +1372,7 @@ def validate_mfgp(run: Run) -> mfgp.MFGPPredictionResults:
     p = paths(run)
     return predict_energy_mfgp(p.cnp_predictions('validation'), mfgp_raw, model_path=p.mfgp_model, output_path=p.mfgp / f'mfgp_{TARGET}_validation_predictions.csv')
 def predict_holdout(run: Run) -> HoldoutResult:
-    """CNP + MF-GP on the holdout geometries (outputs/<run>/sim/holdout), compared with their HF truth.
-
-    The holdout files go through the same labelling and HDF5 path as training data, so the CNP sees
-    identical inputs. Outputs land in outputs/<run>/energy/holdout/.
-    """
+    """Run the CNP and MF-GP on the holdout geometries and compare with their truth."""
     target_raw, cnp_raw, mfgp_raw = _configs(run)
     p = paths(run)
     blocks = target_raw.get('blocks', {})

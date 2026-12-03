@@ -1,5 +1,4 @@
 # Shell target: which nested cylindrical shell each interaction lands in.
-# Input data and output folders come from the run (outputs/<run>/sim/train -> outputs/<run>/shell/).
 
 [data]
 output_format = "csv"

@@ -1,4 +1,4 @@
-"""Commands for running the CNP on a genearlized distribution"""
+"""Categorical Conditional Neural Process: model, training and prediction."""
 
 from __future__ import annotations
 
@@ -53,7 +53,7 @@ def set_seed(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 def _ensure_batch(batch: ClassificationBatch | tuple[object, object]) -> ClassificationBatch:
-    """Takes in general sequence of (x,y) or ClassificationBatch and makes sure its formatted correctly"""
+    """Turn an (x, y) tuple or ClassificationBatch into a checked ClassificationBatch."""
     # Confirm input is correct
     if isinstance(batch, ClassificationBatch):
         x, y, = batch.x, batch.y
@@ -120,7 +120,7 @@ def default_classification_loss(logits: torch.Tensor, target: torch.Tensor) -> t
     return -(dist*log_probs).sum(dim=-1).mean()
 
 # -----------------------------------------------------------------------------
-# Feature engineering (energy pipeline: detector_R/detector_Z/s_r/s_z_from_center)
+# Input features
 # -----------------------------------------------------------------------------
 def build_cnp_features(
     theta: np.ndarray,
@@ -129,33 +129,7 @@ def build_cnp_features(
     r_ref: float = 2000.0,
     z_ref: float = 2000.0,
 ) -> np.ndarray:
-    """Build a well-scaled x for the CNP from raw detector geometry + event position.
-
-    theta: (N, 2) array of [detector_R, detector_Z] (raw, physical units,
-        constant per detector geometry).
-    phi: (N, 2) array of [s_r, s_z_from_center] (raw, physical units,
-        per-event position).
-
-    Returns (N, 4) float32 array:
-        [detector_R / r_ref, detector_Z / z_ref, s_r / detector_R, s_z_from_center / detector_Z]
-
-    detector_R/detector_Z are divided by a fixed design-space reference
-    (r_ref/z_ref) rather than standardized from the training data, since
-    MF-GP intentionally samples detector geometries across a wide range that
-    can extend beyond whatever's in the current training pool -- pick
-    r_ref/z_ref generously above the largest geometry you expect to explore.
-    s_r/s_z_from_center are divided by that *same event's* detector_R/
-    detector_Z, turning raw position into a fractional position (how far
-    towards the wall/end-cap this event sits) that's already O(1) and
-    naturally comparable across different detector sizes; note this ratio
-    can run slightly above 1 for events sourced right at/near the boundary,
-    which is expected and not a bug.
-
-    This only changes what tensor gets fed into DeterministicCNP -- it does
-    not touch the raw theta/phi columns stored elsewhere (HDF5 datasets,
-    manifests, dataframes), so anything downstream (e.g. MF-GP, which reads
-    its own raw detector_R/detector_Z columns) is unaffected.
-    """
+    """Scale geometry by r_ref/z_ref and source position by its own detector size, giving an (N, 4) O(1) input."""
     theta = np.asarray(theta, dtype=np.float64)
     phi = np.asarray(phi, dtype=np.float64)
     if theta.ndim != 2 or theta.shape[1] != 2:
@@ -186,14 +160,7 @@ def build_cnp_features(
 # CNP model
 # -----------------------------------------------------------------------------
 class MLP(nn.Module):
-    """Linear -> LayerNorm -> ReLU -> Dropout stack.
-
-    LayerNorm is inserted after every hidden Linear layer (never after the
-    final output layer, which must stay free to produce raw logits/sigma).
-    This keeps activation scale/variance consistent from layer to layer
-    regardless of input scale, which is what prevents the signal from a
-    deep stack from collapsing to a near-constant output as depth grows.
-    """
+    """Linear -> LayerNorm -> ReLU -> Dropout layers; the last layer is a plain Linear."""
     def __init__(self, sizes: Sequence[int], dropout: float = 0.0) -> None:
         super().__init__()
         layers: list[nn.Module] = []
@@ -210,7 +177,7 @@ class MLP(nn.Module):
         return self.net(x)
 
 class DeterministicCNP(nn.Module):
-    """Deterministic CNP whos output is a categorical prob. distribution"""
+    """Deterministic CNP that outputs a categorical probability distribution."""
     def __init__(
         self,
         x_dim: int,
@@ -225,11 +192,7 @@ class DeterministicCNP(nn.Module):
         self.x_dim = int(x_dim)
         self.n_classes = int(n_classes)
 
-        # Trimmed from 8 hidden layers to 4: with a low-dimensional x (a
-        # handful of physical features) and no normalization, the old 8-layer
-        # stack was deep enough that per-event signal from x/context vanished
-        # almost completely by the output layer. 4 layers + LayerNorm keeps
-        # plenty of capacity for a 100-way decision without that collapse.
+        # 4 hidden layers with LayerNorm; the old 8-layer stack washed out the input signal.
         if encoder_sizes is None:
             encoder_sizes = [x_dim + n_classes, 64, hidden, hidden, repr_dim]
         if decoder_sizes is None:
@@ -486,12 +449,7 @@ def _write_checkpoint(
     warmup_steps: int,
     warmup_pool_size: int,
 ) -> None:
-    """Write (overwrite) the checkpoint file for the current model state.
-
-    Used both for the periodic end-of-epoch checkpoint and the final save --
-    they're the same operation, just called at different points in training,
-    so there's a single place that defines the checkpoint schema.
-    """
+    """Write the checkpoint for the current model state."""
     torch.save({
         "checkpoint_format": CNP_CHECKPOINT_FORMAT,
         "state_dict": model.state_dict(),
@@ -551,28 +509,7 @@ def train_cnp(
     warmup_steps: int = 0,
     warmup_pool_size: int = 8,
 ) -> TrainResult:
-    """
-    Train the Categorical CNP on externally supplied data
-    Parameters carrying physical meaning are defined externally
-
-    train_batch_fn(batch_size)
-        Return a random/sampled training ClassificationBatch
-    validation_batch_fn(batch_size)
-        Optional independent validation provider.
-        Defaults to train_batch_fn
-    epoch_batches_fn(batch_size)
-        Optioanl full-pass provider. When supplied, it defines all batches for each epochs and steps_per_epoch is ignored
-    inference_context_fn(context_size)
-        Optional provider used to construct the fixed context embedded in the checkpoint
-        Defaults to train_batch_fn
-    loss_fn(logits, target)
-        Optional external loss
-        Defaults to hard/soft categorical cross entropy
-
-    Note: x should already be normalized to an O(1) scale by the caller
-    (e.g. via build_cnp_features below) before it's handed to train_batch_fn/
-    validation_batch_fn/etc. This module applies no rescaling of its own.
-    """
+    """Train the categorical CNP on batches from the given providers. Inputs must already be O(1); no scaling is applied here."""
     # Checks
     if n_classes < 2:
         raise ValueError("n_classes must be atleast 2")
@@ -632,9 +569,7 @@ def train_cnp(
     optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate, weight_decay=weight_decay)
     rng = np.random.default_rng(seed)
 
-    # Keep the context to save with the model. Sampled once up front (rather
-    # than after the loop) so it's available for every per-epoch checkpoint,
-    # not just a final save.
+    # Sample the saved inference context once, so every checkpoint includes it.
     context_batch = _ensure_batch(inference_context_fn(inference_context_size))
     if len(context_batch.x) < 2:
         raise ValueError("Inference context provider returned fewer than 2 samples.")
@@ -886,7 +821,7 @@ def predict_distribution(
     chunk_size: int = 20000,
     device: Optional[str] = None,
 ) -> PredictionResults:
-    """Return only generic categorical predictions - interpretation is external"""
+    """Class probabilities and MC-dropout uncertainty for x from a saved checkpoint."""
     if chunk_size <= 0:
         raise ValueError("chunk_size must be positive")
 

@@ -34,11 +34,7 @@ def _try_read_table(path: Path, nrows: Optional[int]) -> pd.DataFrame:
 
 
 def _normalize_columns(df: pd.DataFrame, path: Path, extra_columns: Sequence[str] = ()) -> pd.DataFrame:
-    """Normalize column names while preserving the leading global event id column.
-
-    ``extra_columns`` are additional numeric columns the caller requires (e.g. simulation E0/direction);
-    they are kept and validated exactly like EXPECTED_COLUMNS.
-    """
+    """Map a raw table onto the event ID column, EXPECTED_COLUMNS and extra_columns, all numeric."""
 
     normalized = df.copy()
     normalized.columns = [str(column).strip() for column in normalized.columns]
@@ -104,10 +100,7 @@ def _normalize_columns(df: pd.DataFrame, path: Path, extra_columns: Sequence[str
 
 
 def load_event_file(path: Path, *, max_rows: Optional[int] = None, extra_columns: Sequence[str] = ()) -> pd.DataFrame:
-    """Load a single event file and append metadata columns.
-
-    ``extra_columns`` are required in addition to EXPECTED_COLUMNS and are kept in the result.
-    """
+    """Load one simulation CSV with EXPECTED_COLUMNS plus extra_columns, and add r and s_r."""
 
     raw = _try_read_table(path, nrows=max_rows)
     df = _normalize_columns(raw, path, extra_columns)

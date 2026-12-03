@@ -1,4 +1,4 @@
-# Smoke test CNP: tiny model, a few steps. Checks that training and prediction run, not that they are good.
+# Smoke test CNP: tiny model, a few steps.
 
 [run]
 seed = 42

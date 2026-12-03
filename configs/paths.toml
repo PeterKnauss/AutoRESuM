@@ -1,15 +1,12 @@
-# Machine-specific paths. Relative paths are relative to the repo root.
-# To change them on one machine only, copy this file to configs/paths.local.toml (gitignored) and edit that.
+# Machine paths (relative to the repo root). Override per machine in configs/paths.local.toml.
 
-# Parent folder of every run folder (outputs/<run name>/). Sim data is large: on the server point this
-# at the data disk. The XLZD_OUTPUTS environment variable overrides it.
+# Parent of the run folders; point at the data disk on the server. $XLZD_OUTPUTS overrides it.
 outputs_root = "outputs"
 
-# geant4.sh to source before building or running Geant4. Leave empty if your shell already sets Geant4 up
-# (geant4-config on PATH and the G4*DATA variables exported).
+# geant4.sh to source before Geant4 commands; empty if the shell already has Geant4 set up.
 geant4_setup = ""
 
-# Extra arguments for cmake, e.g. on the ARM Mac:
+# Extra cmake arguments, e.g. on the ARM Mac:
 # cmake_args = ["-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
 #               "-DEXPAT_LIBRARY=/opt/homebrew/Cellar/expat/2.8.1/lib/libexpat.dylib",
 #               "-DEXPAT_INCLUDE_DIR=/opt/homebrew/Cellar/expat/2.8.1/include"]

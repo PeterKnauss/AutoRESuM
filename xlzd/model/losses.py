@@ -1,9 +1,4 @@
-"""Losses for ordered categorical targets (shell index, energy bin).
-
-Kept out of cnp.py on purpose: the CNP is class-agnostic, and the "neighbouring classes are similar"
-assumption belongs to the target that defines the classes. Both targets inject these through
-``cnp.train_cnp(..., loss_fn=...)``.
-"""
+"""Losses for ordered classes (shell index, energy bin), passed to cnp.train_cnp as loss_fn."""
 
 from __future__ import annotations
 
@@ -15,11 +10,7 @@ import numpy as np
 
 
 def ordinal_classification_loss(logits, target, *, sigma: float = 1.25, hard_fraction: float = 0.5, class_weights=None):
-    """Blend of hard cross entropy and cross entropy against a Gaussian centred on the true class.
-
-    ``hard_fraction`` = 1 is plain cross entropy; lower values give partial credit to nearby classes.
-    ``sigma`` is the Gaussian width in classes.
-    """
+    """Cross entropy against a mix of the true class and a Gaussian around it. hard_fraction = 1 is plain cross entropy."""
     import torch
     import torch.nn.functional as F
 

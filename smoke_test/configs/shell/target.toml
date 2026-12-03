@@ -1,6 +1,5 @@
 # Shell target: which nested cylindrical shell each interaction lands in.
-# Smoke test version: small blocks.
-# Input data and output folders come from the run (outputs/<run>/sim/train -> outputs/<run>/shell/).
+# Smoke test: small blocks.
 
 [data]
 output_format = "csv"

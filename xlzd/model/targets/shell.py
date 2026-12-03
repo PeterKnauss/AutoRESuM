@@ -1,12 +1,4 @@
-"""Shell target: label each interaction by which nested cylindrical shell it lands in.
-
-CNP:   (geometry, source position, direction, E0) -> P(shell)          100 ordered classes
-MF-GP: geometry -> P(interaction inside shells 1..n_shell)            one scalar per geometry
-
-Stages (each takes a Run and reads configs/shell/*.toml):
-    prepare(run) -> train_cnp(run) -> predict_cnp(run, split) -> train_mfgp(run) -> validate_mfgp(run)
-    predict_holdout(run)
-"""
+"""Shell target: the CNP learns which nested shell each interaction lands in. The MF-GP learns P(shells 1..n_shell) per geometry."""
 
 from __future__ import annotations
 
@@ -70,7 +62,7 @@ TARGET_COLUMN = "target_shell"
 
 @dataclass
 class ShellConfig:
-    """Top level config that houses all data about shell distributions"""
+    """Shell settings; R_max, Z_max and z_center are filled in per geometry."""
     R_max: float | None = None
     Z_max: float | None = None
     n_shells: int = 100
@@ -220,7 +212,7 @@ def build_shell_config_for_manifest_row(row: pd.Series, base_shell_cfg: ShellCon
     )
 
 # -----------------------------------------------------------------------------
-# Data conversion
+# Labelling
 # -----------------------------------------------------------------------------
 
 def shell_boundaries(shell_cfg: ShellConfig) -> pd.DataFrame:
@@ -287,12 +279,7 @@ def build_shell_table(df_for_support: pd.DataFrame, shell_cfg: ShellConfig) -> p
     return out.sort_values(["shell_index"]).reset_index(drop=True)
 
 def positive_shells_for_block(block_df: pd.DataFrame, shell_table_df: pd.DataFrame) -> pd.Series:
-    """
-    Return one positive shell index per event
-
-    The returned shell is one-indexed
-    Events outside the detector bounds are labelled NaN
-    """
+    """One-indexed shell of each event; NaN outside the detector."""
     positive_shell = pd.Series(np.nan, index=block_df.index, dtype="float")
 
     for row in shell_table_df.itertuples(index=False):
@@ -315,11 +302,7 @@ def add_shell_input_features(
     phi_headers: Sequence[str] = PHI_HEADERS,
     z_center: float | None = None,
 ) -> pd.DataFrame:
-    """Add the derived CNP input columns (s_r, dir_r, dir_z) that are not read straight from the CSV.
-
-    Direction and E0 inputs need the raw dirX, dirY, dirZ and E0 columns, which
-    ``load_event_file(..., extra_columns=SIM_INPUT_COLUMNS)`` provides.
-    """
+    """Add the derived CNP inputs s_r, dir_r and dir_z."""
     use_direction = any(c in DIRECTION_HEADERS for c in phi_headers)
     use_e0 = any(c in ENERGY_INPUT_HEADERS for c in phi_headers)
 
@@ -426,13 +409,7 @@ def assign_shell_labels_for_file(
     return labeled.reset_index(drop=True)
 
 def compact_shell_events(events: pd.DataFrame, *, source_categories: Sequence[str] | None = None) -> pd.DataFrame:
-    """Keep only the columns the H5 blocks need, and store them compactly.
-
-    Raw deposit columns (x, y, z, ETPC, dirX/Y/Z, strings, ...) are not needed after
-    labeling. Continuous columns become float32, which is what the H5 files store
-    anyway, so the written blocks are unchanged. E0 and weight stay float64 because
-    they are written to the block meta at that precision.
-    """
+    """Keep only the columns the HDF5 blocks need, in compact dtypes."""
     float32_cols = ["detector_R", "detector_Z", "detector_z_center", *POSITION_HEADERS, *DIRECTION_HEADERS]
     float64_cols = ["E0", "weight"]
     int32_cols = [TARGET_COLUMN, "shell_index", "fidelity"]
@@ -466,14 +443,7 @@ def write_h5_class_block(
     phi_headers: Sequence[str],
     meta: dict[str, np.ndarray],
 ) -> None:
-    """Write one event-level h5 block
-
-    Datasets
-        theta:          float32, shape (N, theta_dim)
-        phi:            float32, shape (N, phi_dim)
-        target_shell:   int64, shape (N, ) zero-indexed class labels
-        meta:           event_index and one-based shell index
-    """
+    """Write one HDF5 block: theta, phi, target_shell (zero-indexed) and per-event meta."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
     theta = np.asarray(theta, dtype=np.float32)
     phi = np.asarray(phi, dtype=np.float32)
@@ -514,7 +484,7 @@ def write_h5_all_class_blocks(
     phi_headers: Sequence[str],
     n_shells: int,
 ) -> pd.DataFrame:
-    """Write the h5 for all the blocks one at a time"""
+    """Write every block to HDF5 and return their manifest table."""
     output_dir.mkdir(parents=True, exist_ok=True)
     records: list[dict[str, object]] = []
 
@@ -731,7 +701,7 @@ def _reset_dir(path: Path, label: str) -> None:
 
 
 def prepare_shell_cnp_data(config: PreparationConfig, *, verbose: bool = False) -> PreparationResult:
-    """Run the raw-event -> shell-labelled HDF5 preparation pipeline."""
+    """Label, split and write the shell training and validation HDF5 blocks."""
     config.validate()
     validation_fraction = config.split.validation_fraction
     total_start = time.perf_counter()
@@ -872,10 +842,7 @@ def prepare_shell_holdout_blocks(
     block_size: int,
     output_format: str = "csv",
 ) -> Path:
-    """Label the holdout geometries exactly like training data and write them as HDF5 blocks.
-
-    Nothing is split off or dropped: every event of every holdout file is kept.
-    """
+    """Label every holdout event like training data and write HDF5 blocks."""
     output_dir = Path(output_dir)
     _reset_dir(output_dir, "shell holdout blocks")
     labeled = label_manifest_events(input_dir, base_shell)
@@ -925,15 +892,7 @@ def compute_shell_class_weights(pool: ShellH5EventPool, *, beta: float = 0.5, ma
 shell_classification_loss = ordinal_classification_loss
 
 class ShellH5EventPool:
-    """
-    Read shell HDF5 blocks and write to CNP (x,y) batches
-
-    CNP sees:
-        x = [scaled geometry, fractional source position, source direction, E0 / E0_REF]
-        y = target_shell
-
-    Does not pass shell knowledge to CNP
-    """
+    """Reads shell HDF5 blocks and serves CNP (x, y) batches."""
     def __init__(
         self,
         directory: str | Path,
@@ -1040,8 +999,6 @@ class ShellH5EventPool:
                 raise ValueError(f"{file_path.name}: fidelity has {len(fidelity)} values for {len(target_shell)} events")
             meta["fidelity"] = _validate_fidelity_series(fidelity, context=f"{file_path.name} meta/fidelity",).to_numpy(dtype=np.int32)
 
-            # Geometry and source position go through the generic CNP feature builder; the
-            # source direction and E0 are appended afterwards (already O(1) after scaling).
             x = build_cnp_inputs(theta, phi, self.phi_headers)
 
         result = (x, target_shell, meta)
@@ -1355,17 +1312,7 @@ def build_shell_mfgp_training_data(
     shell_n: int,
     iteration: int = 0,
 ) -> mfgp.MFGPTrainingData:
-    """Convert shell-wise CNP training output into generic MF-GP training data.
-
-    Low fidelity:
-        x_lf = detector geometry
-        y_lf = sum of CNP probabilities for shells 1..shell_n
-        y_lf_err = shell uncertainties combined in quadrature
-
-    High fidelity:
-        x_hf = detector geometry
-        y_hf = sum of raw probabilities for shells 1..shell_n
-    """
+    """MF-GP training data: LF = summed CNP probability of shells 1..shell_n, HF = summed truth."""
 
     df = _load_shell_mfgp_rows(
         cnp_prediction_path,
@@ -1457,7 +1404,7 @@ def build_shell_mfgp_validation_data(
     )
 
 # -----------------------------------------------------------------------------
-# Runners (explicit paths and loaded config dicts)
+# Runners
 # -----------------------------------------------------------------------------
 
 def train_shell_cnp(target_raw: dict, cnp_raw: dict, *, prepared_dir: Path, out_dir: Path) -> cnp.TrainResult:
@@ -1522,12 +1469,7 @@ def check_checkpoint_inputs(
     n_shells: int,
     theta_headers: Sequence[str] = THETA_HEADERS,
 ) -> dict:
-    """Fail early if a CNP checkpoint was trained on different inputs than the prepared data.
-
-    Checkpoints written before the direction/E0 inputs existed have a 4-column
-    input and cannot be used with the current blocks, so they are rejected
-    with a message that says to retrain instead of a tensor shape error.
-    """
+    """Raise if a CNP checkpoint was trained on different inputs or shell counts than the current data."""
     import torch
 
     ckpt = torch.load(Path(model_path), map_location="cpu")
@@ -1671,8 +1613,7 @@ def predict_shell_pool(
         if n_samples <= 0:
             continue
 
-        # Event-weighted means. With unit weights these reduce exactly to the plain
-        # per-event averages (y_cnp_err is the weighted RMS of the per-event uncertainty).
+        # Event-weighted means (plain means when every weight is 1).
         weight_sum = float(state["weight_sum"])
         y_cnp = state["probability_sum"] / weight_sum
         y_cnp_err = np.sqrt(state["uncertainty_sq_sum"] / weight_sum)
@@ -1749,7 +1690,7 @@ def predict_shell_mfgp(
     )
 
 # -----------------------------------------------------------------------------
-# Stages: what the notebooks call. Each reads configs/shell/*.toml and writes under outputs/<run>/shell/.
+# Stages (called by the notebooks)
 # -----------------------------------------------------------------------------
 
 def paths(run: Run) -> TargetPaths:
@@ -1813,11 +1754,7 @@ def validate_mfgp(run: Run) -> mfgp.MFGPPredictionResults:
 
 
 def predict_holdout(run: Run) -> HoldoutResult:
-    """CNP + MF-GP on the holdout geometries (outputs/<run>/sim/holdout), compared with their HF truth.
-
-    The holdout files go through the same labelling and HDF5 path as training data, so the CNP sees
-    identical inputs. Outputs land in outputs/<run>/shell/holdout/.
-    """
+    """Run the CNP and MF-GP on the holdout geometries and compare with their truth."""
     target_raw, cnp_raw, mfgp_raw = _configs(run)
     p = paths(run)
     blocks = target_raw.get("blocks", {})

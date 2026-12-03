@@ -1,12 +1,11 @@
 # Energy target: energy each event deposits inside an inner (fiducial) volume.
-# Input data and output folders come from the run (outputs/<run>/sim/train -> outputs/<run>/energy/).
 
 [data]
 output_format = "csv"
 # max_rows_per_file = 100000  # Optional. Leave out to read every row.
 
 [energy]
-inner_fraction = 0.8   # inner volume = this fraction of the detector volume (R and Z scaled by its cube root)
+inner_fraction = 0.8   # inner volume as a fraction of the detector volume
 
 n_energy_bins = 100
 energy_min = 0.0

@@ -1,13 +1,5 @@
 #!/usr/bin/env python3
-"""Stand-in for the XLZD_LXe binary, for testing the Python pipeline on a machine without Geant4.
-
-Reads the same macro the real binary gets and writes LXe_output.root with the same trees
-(LXeDeposits, LXeEvents, and LXeGammas in ion mode). The physics is a toy: gammas start on the skin,
-interact after an exponential path length and deposit part or all of E0 in a few nearby steps. The numbers
-mean nothing; the file layout matches, so sweep -> clustering -> conversion -> model runs end to end.
-
-Used by run_smoke_test.py --fake-geant4 (through $XLZD_G4_EXECUTABLE). Never used for real data.
-"""
+"""Toy stand-in for the XLZD_LXe binary: same macro in, same ROOT trees out. For testing without Geant4 only."""
 
 import re
 import sys

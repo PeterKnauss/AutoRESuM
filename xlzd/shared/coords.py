@@ -1,4 +1,4 @@
-"""Axial distance from the detector center (data are stored bottom-origin, centre at z_center)."""
+"""Distance along z from the detector centre."""
 
 from __future__ import annotations
 

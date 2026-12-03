@@ -1,14 +1,4 @@
-"""Repo paths, config loading, and the per-run output layout.
-
-Every stage reads its settings from ``configs/`` and writes under ``outputs/<run name>/``::
-
-    outputs/<run>/
-    ├── configs/            copies of every config a stage loaded (what the run actually used)
-    ├── sim/train/          converted CSVs + file_manifest.csv (LF + HF training geometries)
-    ├── sim/holdout/        converted CSVs + file_manifest.csv (held-out HF geometries)
-    ├── shell/{prepared,cnp,mfgp,holdout}/
-    └── energy/{prepared,cnp,mfgp,holdout}/
-"""
+"""Repo paths, config loading, and the outputs/<run>/ layout."""
 
 from __future__ import annotations
 
@@ -84,14 +74,7 @@ class TargetPaths:
 
 
 class Run:
-    """One named pipeline run. Everything it produces lives in ``outputs/<name>/``.
-
-    Args:
-        name: run name, used as the output folder name.
-        configs_dir: folder holding ``sim.toml``, ``shell/`` and ``energy/`` (default: ``configs/``).
-        outputs_root: parent of the run folder. If not given: $XLZD_OUTPUTS, then ``outputs_root`` in
-            ``configs/paths.local.toml`` / ``configs/paths.toml``, then ``outputs/`` in the repo.
-    """
+    """One named run: reads configs from configs_dir and writes everything to outputs/<name>/."""
 
     def __init__(self, name: str, *, configs_dir: str | Path | None = None, outputs_root: str | Path | None = None):
         if not re.fullmatch(r"[A-Za-z0-9._-]+", str(name)):
@@ -111,10 +94,7 @@ class Run:
         self.root = self.outputs_root / self.name
 
     def _machine_settings(self) -> dict:
-        """Machine-specific paths: configs/paths.toml, overridden key by key by configs/paths.local.toml (gitignored).
-
-        Always read from the main configs/ folder, so a smoke test or other configs_dir uses the same machine.
-        """
+        """configs/paths.toml, overridden by configs/paths.local.toml if present."""
         settings: dict = {}
         for name in ("paths.toml", "paths.local.toml"):
             if (CONFIGS_DIR / name).exists():

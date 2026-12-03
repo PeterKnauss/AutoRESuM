@@ -1,4 +1,4 @@
-# MF-GP settings for the shell target. Files are written to outputs/<run>/shell/mfgp/.
+# MF-GP settings for the shell target.
 
 [run]
 random_state = 42

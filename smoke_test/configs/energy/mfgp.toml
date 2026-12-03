@@ -1,6 +1,4 @@
-# MF-GP settings for the energy target. Files are written to outputs/<run>/energy/mfgp/.
-
-# The MF-GP scalar (ROI efficiency) is set by [energy] target_energy / target_half_width in target.toml.
+# MF-GP settings for the energy target.
 
 [run]
 random_state = 42
