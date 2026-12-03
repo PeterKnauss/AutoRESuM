@@ -5,10 +5,7 @@
 #include <utility>
 #include <vector>
 
-// Per-event bookkeeping shared by the generator, stacking, stepping and event actions.
-// The generator resets and fills the source part at the start of every event; the
-// event action writes it out (and the gamma list) in EndOfEventAction.
-// thread_local so the same code stays correct if the run manager is ever made multithreaded.
+// Per-event record (E0, direction, weight, decay gammas) shared by the generator, stacking, stepping and event actions.
 struct MyEventInfo
 {
     // source (filled by the generator)

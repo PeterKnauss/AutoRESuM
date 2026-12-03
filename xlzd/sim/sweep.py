@@ -1,16 +1,4 @@
-"""Simulate every geometry in the design and leave model-ready CSVs + manifests in the run folder.
-
-Per geometry: write a macro -> run Geant4 in a scratch folder -> cluster deposits (5 mm) -> shift to
-bottom-origin and apply cuts -> move the CSV into sim/train or sim/holdout -> add its manifest row.
-The ROOT file and scratch folder are deleted afterwards. A geometry already in its manifest is skipped, so
-an interrupted sweep resumes where it stopped.
-
-    outputs/<run>/sim/
-    ├── design.csv          every geometry and its settings
-    ├── sweep_log.csv       one row per finished geometry (events, clusters kept, timing, seeds)
-    ├── train/              R<r>_H<h>_F<f>.csv + file_manifest.csv  (LF and HF training geometries)
-    └── holdout/            same, for the held-out HF geometries
-"""
+"""Simulate every geometry and write the cluster CSVs and manifests the model reads."""
 
 from __future__ import annotations
 
@@ -26,7 +14,7 @@ import pandas as pd
 from xlzd.shared.paths import Run
 from xlzd.sim import g4
 from xlzd.sim.clustering import cluster_lxe_csv
-from xlzd.sim.convert import add_to_manifest, convert_cluster_csv, file_name, read_manifest
+from xlzd.sim.manifest import add_to_manifest, file_name, read_manifest
 from xlzd.sim.design import sample_design
 
 
@@ -44,7 +32,7 @@ class SweepJob:
     work_dir: str
     macro_text: str
     cluster_distance_mm: float
-    etpc_min: float
+    min_cluster_energy: float
     setup: str | None
 
     @property
@@ -84,7 +72,7 @@ def build_macro(geant4_cfg: dict, *, radius: int, half_height: int, n_events: in
 
 
 def _run_job(job: SweepJob) -> dict:
-    """Simulate, cluster and convert one geometry. Runs in a worker process."""
+    """Simulate and cluster one geometry (runs in a worker process)."""
     start = time.perf_counter()
     work = Path(job.work_dir)
     if work.exists():
@@ -97,9 +85,9 @@ def _run_job(job: SweepJob) -> dict:
     sim_seconds = time.perf_counter() - start
 
     staged = work / job.filename
-    clusters = cluster_lxe_csv(root_file, staged, distance=job.cluster_distance_mm, write_meta=False)
+    clusters = cluster_lxe_csv(root_file, staged, distance=job.cluster_distance_mm,
+                               min_energy=job.min_cluster_energy, write_meta=False)
     root_file.unlink()
-    cuts = convert_cluster_csv(staged, job.radius, job.half_height, etpc_min=job.etpc_min)
 
     out_dir = Path(job.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -115,9 +103,8 @@ def _run_job(job: SweepJob) -> dict:
         "n_events": job.n_events,
         "n_events_emitted": clusters["nEventsEmitted"],
         "n_events_with_deposit": clusters["nEvents"],
-        "clusters": cuts["rows_before"],
-        "clusters_kept": cuts["rows_after"],
-        "dropped_fraction": cuts["dropped_fraction"],
+        "clusters": clusters["nClusters"],
+        "clusters_below_min_energy": clusters["nClustersBelowMinEnergy"],
         "sim_seconds": round(sim_seconds, 1),
         "total_seconds": round(time.perf_counter() - start, 1),
         "seed1": job.seed1,
@@ -127,7 +114,7 @@ def _run_job(job: SweepJob) -> dict:
 
 def plan_jobs(run: Run, design: pd.DataFrame, sim_cfg: dict, *, overwrite: bool = False) -> list[SweepJob]:
     geant4_cfg = sim_cfg.get("geant4", {})
-    convert_cfg = sim_cfg.get("convert", {})
+    cluster_cfg = sim_cfg.get("clustering", {})
     done = {
         str(run.train_data): set(read_manifest(run.train_data)["filename"]),
         str(run.holdout_data): set(read_manifest(run.holdout_data)["filename"]),
@@ -153,8 +140,8 @@ def plan_jobs(run: Run, design: pd.DataFrame, sim_cfg: dict, *, overwrite: bool 
             work_dir=str(run.sim_dir / "_work" / Path(name).stem),
             macro_text=build_macro(geant4_cfg, radius=int(row["radius"]), half_height=int(row["half_height"]),
                                    n_events=int(row["n_events"]), seeds=seeds),
-            cluster_distance_mm=float(convert_cfg.get("cluster_distance_mm", 5.0)),
-            etpc_min=float(convert_cfg.get("etpc_min", 0.01)),
+            cluster_distance_mm=float(cluster_cfg.get("distance_mm", 5.0)),
+            min_cluster_energy=float(cluster_cfg.get("min_energy_MeV", 0.01)),
             setup=str(setup) if setup else None,
         ))
     return jobs
@@ -171,11 +158,7 @@ def _record(run: Run, job: SweepJob, result: dict) -> None:
 
 
 def run_sweep(run: Run, design: pd.DataFrame | None = None, *, n_workers: int = 1, overwrite: bool = False) -> pd.DataFrame:
-    """Simulate the design (default: sampled from configs/sim.toml). Returns the sweep log.
-
-    n_workers > 1 runs that many geometries at once (each Geant4 run is single-threaded).
-    overwrite=True re-simulates geometries that are already in a manifest.
-    """
+    """Simulate each geometry not already in a manifest; returns the sweep log. n_workers geometries run at once."""
     sim_cfg = run.config("sim.toml")
     design = sample_design(sim_cfg) if design is None else design
     g4.require_executable()
@@ -197,7 +180,7 @@ def run_sweep(run: Run, design: pd.DataFrame | None = None, *, n_workers: int = 
                 print(f"    FAILED: {error}", flush=True)
                 continue
             _record(run, job, result)
-            print(f"    kept {result['clusters_kept']:,} clusters in {result['total_seconds']:.0f}s", flush=True)
+            print(f"    kept {result['clusters']:,} clusters in {result['total_seconds']:.0f}s", flush=True)
     else:
         with ProcessPoolExecutor(max_workers=n_workers) as pool:
             futures = {pool.submit(_run_job, job): job for job in jobs}
@@ -210,7 +193,7 @@ def run_sweep(run: Run, design: pd.DataFrame | None = None, *, n_workers: int = 
                     print(f"[{k}/{len(jobs)}] {job.filename} FAILED: {error}", flush=True)
                     continue
                 _record(run, job, result)
-                print(f"[{k}/{len(jobs)}] {job.filename}: kept {result['clusters_kept']:,} clusters "
+                print(f"[{k}/{len(jobs)}] {job.filename}: kept {result['clusters']:,} clusters "
                       f"in {result['total_seconds']:.0f}s", flush=True)
 
     if failures:

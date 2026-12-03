@@ -5,8 +5,7 @@
 #include "G4AnalysisManager.hh"
 #include "G4Event.hh"
 
-// Writes the event-level ntuples (one row per event, including events with no LXe deposit)
-// and the list of decay gammas (ion mode).
+// Writes one row per event (even with no LXe deposit) and, in ion mode, the decay gammas.
 class MyEventAction : public G4UserEventAction
 {
 public:

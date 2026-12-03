@@ -1,7 +1,4 @@
-"""Figures of the simulated data: source positions and cluster topology (single-/multi-site events).
-
-Input files are the converted CSVs in outputs/<run>/sim/{train,holdout}/ (bottom-origin, z in [0, 2H]).
-"""
+"""Figures of the simulated data: source positions and cluster topology."""
 
 from __future__ import annotations
 
@@ -19,7 +16,7 @@ FILE_PATTERN = re.compile(r"R(\d+)_H(\d+)_F(\d+)")
 
 
 def list_sim_files(folder: str | Path) -> pd.DataFrame:
-    """Converted CSVs in a folder with their radius, half-height and fidelity (from the file name)."""
+    """Simulation CSVs in a folder with their radius, half-height and fidelity."""
     rows = []
     for path in sorted(Path(folder).glob("R*_H*_F*.csv")):
         m = FILE_PATTERN.search(path.name)
@@ -29,14 +26,14 @@ def list_sim_files(folder: str | Path) -> pd.DataFrame:
 
 
 def source_distribution(files: pd.DataFrame, *, r_bins: int = 46, z_bins: int = 46):
-    """2D histogram of source positions over all files: (s_r / R)^2 vs (sz - H) / H (centre at 0)."""
+    """2D histogram of source positions over all files: (s_r / R)^2 vs sz / H."""
     r_edges = np.linspace(0, 1.15, r_bins + 1)
     z_edges = np.linspace(-1.15, 1.15, z_bins + 1)
     counts = np.zeros((r_bins, z_bins), dtype=np.int64)
     for row in tqdm(files.itertuples(index=False), total=len(files), desc="Reading CSV files"):
         df = pd.read_csv(row.path, usecols=["sx", "sy", "sz"])
         r = ((df["sx"] ** 2 + df["sy"] ** 2) / row.radius**2).to_numpy()
-        z = ((df["sz"] - row.half_height) / row.half_height).to_numpy()
+        z = (df["sz"] / row.half_height).to_numpy()
         counts += np.histogram2d(r, z, bins=[r_edges, z_edges])[0].astype(np.int64)
     return counts, r_edges, z_edges
 
@@ -73,11 +70,7 @@ def plot_source_distribution(counts, r_edges, z_edges):
 
 
 def plot_tpc_clusters(clusters, energy_threshold=0.01, event_id=None, bins=80):
-    """Plot cluster energies, multiplicity, and event energies.
-
-    Assumes energy in MeV and positions in mm.
-    Returns fig, axes, visible_clusters, event_summary.
-    """
+    """Cluster energies, cluster multiplicity and event energies for one CSV."""
     required = ["eventID", "clusterID", "x", "y", "z", "ETPC"]
     missing = set(required) - set(clusters.columns)
     if missing:
@@ -220,12 +213,7 @@ PAPER_RC = {
 # --- histogramming ---------------------------------------------------
 
 def topology_hists(cluster_E, n_above, event_E, threshold=0.05, e_max=None, bin_width=0.02, n_max=10):
-    """Bin raw arrays (energies in MeV) into the small set of histograms the figure needs.
-
-    cluster_E : energy of every cluster, including those below threshold
-    n_above   : clusters above threshold, per event
-    event_E   : summed cluster energy above threshold, per event
-    """
+    """Histograms for the topology figure from cluster energies and per-event counts and energies."""
     cluster_E = np.asarray(cluster_E)
     n_above = np.asarray(n_above)
     event_E = np.asarray(event_E)
@@ -366,10 +354,7 @@ def plot_cluster_topology(hists, path=None, width=9.0, height=3, show_qbb=True):
 
 
 def plot_cluster_topology_csv(filename, path=None, threshold=0.05, npz=None, **kw):
-    """CSV of clusters -> paper figure. Optionally saves the binned histograms to `npz`.
-
-    Returns fig, summary (the numbers quoted in the caption).
-    """
+    """Topology paper figure from a cluster CSV; returns (fig, caption numbers)."""
     hists = hists_from_csv(filename, threshold=threshold)
     if npz is not None:
         save_hists(npz, hists)

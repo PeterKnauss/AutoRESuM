@@ -1,9 +1,4 @@
-"""Pieces shared by the shell and energy targets: input columns, manifest loading, LF/HF splitting,
-HDF5 block planning, CNP input construction and a few runner helpers.
-
-Anything here must mean the same thing for every target. Target-specific labels, losses settings and
-the CNP -> MF-GP collapse stay in shell.py / energy.py.
-"""
+"""Code shared by the shell and energy targets."""
 
 from __future__ import annotations
 
@@ -100,22 +95,15 @@ def _prediction_meta_array(meta: dict[str, np.ndarray], key: str, n_events: int,
 
 
 def load_file_manifest(input_dir: Path, manifest_name: str = MANIFEST_NAME) -> pd.DataFrame:
-    """
-    Loads data manifest of input files
-
-    Structure:
-        filename   Name of file, extension included
-        R          Maximum radius of the detector
-        Z          Maximum Z (half-height) of the detector
-        z_center   z of the detector center in the file's coordinates (the half-height: data are bottom-origin)
-        fidelity   0 for LF, 1 for HF
-    """
+    """Read file_manifest.csv: filename, R, Z (half-height), z_center (0 if absent), fidelity (0 LF, 1 HF)."""
     manifest_path = input_dir / manifest_name
     if not manifest_path.exists():
         raise FileNotFoundError(f"Missing manifest file {manifest_path}")
     manifest = pd.read_csv(manifest_path,
                            na_values=["", "None", "none", "NULL", "null", "NaN", "nan"],
                            keep_default_na=True)
+    if "z_center" not in manifest.columns:
+        manifest["z_center"] = 0.0  # simulation output is centred on the origin
 
     required = {"filename", "R", "Z", "z_center", "fidelity"}
     missing = required - set(manifest.columns)
@@ -159,12 +147,7 @@ def split_hf_training_validation_indices(
     validation_fraction: float,
     random_seed: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Index version of the LF/HF split: returns row positions into ``events`` instead of copies.
-
-    Keeps every LF event for training and splits HF events with the same seeded
-    permutation as before, so each pool holds exactly the same rows in the same order.
-    Fidelity is read from the file manifest.
-    """
+    """Row indices for LF training, HF training and HF validation; only HF events are split."""
     if "fidelity" not in events.columns:
         raise ValueError("Events are missing the fidelity column")
     fidelity = _validate_fidelity_series(events["fidelity"], context="Prepared events").to_numpy()
@@ -200,10 +183,7 @@ def split_hf_training_validation(
     validation_fraction: float,
     random_seed: int,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Keep every LF event for training and split on HF events (returns DataFrame copies).
-
-    Kept for notebooks; the preparation pipeline uses the index version above to avoid the copies.
-    """
+    """Same split as split_hf_training_validation_indices, returned as DataFrames."""
     lf_rows, hf_training_rows, hf_validation_rows = split_hf_training_validation_indices(
         events, validation_fraction=validation_fraction, random_seed=random_seed,
     )
@@ -215,10 +195,7 @@ def split_hf_training_validation(
 
 
 def plan_pool_blocks(n_rows: int, *, block_size: int) -> tuple[list[tuple[int, int]], int]:
-    """Block boundaries (start, end) and leftover rows, using the same rule as split_pool_into_blocks.
-
-    floor(n_rows / block_size) near-equal blocks, remainder spread so sizes differ by at most one.
-    """
+    """Near-equal (start, end) blocks of about block_size rows, plus the leftover row count."""
     if block_size <= 0:
         raise ValueError("block_size must be positive.")
     num_blocks = int(n_rows) // int(block_size)
@@ -242,12 +219,7 @@ def iter_pool_blocks(table: pd.DataFrame, rows: np.ndarray, plan: Sequence[tuple
 
 
 def add_local_direction_features(df: pd.DataFrame) -> pd.DataFrame:
-    """Rotate the lab-frame source direction into the detector's symmetry frame.
-
-    dir_r: component along the source's outward radial direction (negative = pointing inward).
-    dir_z: dirZ with its sign flipped for sources below z_center (negative = toward the midplane).
-    The tangential component is fixed by the unit norm up to sign, so it is not an input.
-    """
+    """Add dir_r (radial direction component) and dir_z (dirZ, sign-flipped below the centre)."""
     sx, sy = (df[c].to_numpy(dtype=float) for c in ("sx", "sy"))
     dx, dy, dz = (df[c].to_numpy(dtype=float) for c in RAW_DIRECTION_COLUMNS)
     s_r = np.hypot(sx, sy)
@@ -270,10 +242,7 @@ def scale_extra_inputs(values: np.ndarray, headers: Sequence[str]) -> np.ndarray
 
 
 def build_cnp_inputs(theta: np.ndarray, phi: np.ndarray, phi_headers: Sequence[str]) -> np.ndarray:
-    """The CNP's x: scaled geometry + fractional source position, then direction and E0 / E0_REF.
-
-    Used for training batches and for holdout prediction, so both see identical inputs.
-    """
+    """CNP input x: scaled geometry and source position, then direction and E0 / E0_REF."""
     n_pos = len(POSITION_HEADERS)
     if list(phi_headers[:n_pos]) != POSITION_HEADERS:
         raise ValueError(f"phi_headers must start with {POSITION_HEADERS}, got {list(phi_headers)}")

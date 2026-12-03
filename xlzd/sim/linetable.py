@@ -1,31 +1,4 @@
-"""Build a gamma line table from a Geant4 ion-mode run, for use with /generator/spectrumFile.
-
-Run the simulation once with ``/generator/mode ion`` (Bi214 or Tl208 at rest on the skin). Every gamma that
-Geant4's own radioactive-decay data emits is recorded in the LXeGammas tree; this script merges them into
-lines and writes a table that ``/generator/mode lines`` reads::
-
-    # E_MeV   intensity   sampling_weight
-    0.60931   45.49       45.49
-
-``intensity`` is gammas per 100 decays (the generator only uses ratios). ``sampling_weight`` controls how
-often the line is drawn; the generator reweights each event by intensity / sampling, so a boosted line is
-still counted with its physical weight. Without ``--boost-*`` the sampling weight equals the intensity and
-every event weight is 1.
-
-From Python (what notebooks/line_tables.ipynb does)::
-
-    root = simulate_decays("Tl208", n_decays=200_000, work_dir=..., setup=...)
-    table = build_line_table(root)
-    write_line_table(table, line_tables_dir / "Tl208_lines.txt", source=root)
-
-From the shell::
-
-    python -m xlzd.sim.linetable LXe_output.root -o Bi214_lines.txt
-    python -m xlzd.sim.linetable LXe_output.root -o Bi214_boosted.txt --boost-above 2.0 --boost-factor 20
-
-Lines drawn from the table are single gammas. Cascade summing (e.g. 609 + 1764 keV from one decay) is not
-produced by lines mode; use ion mode as the reference for that.
-"""
+"""Gamma line tables for /generator/mode lines, made from an ion-mode run. CLI: python -m xlzd.sim.linetable LXe_output.root -o table.txt"""
 import argparse
 from pathlib import Path
 
@@ -67,11 +40,7 @@ def build_line_table(
     boost_above: float | None = None,
     boost_factor: float | None = None,
 ) -> pd.DataFrame:
-    """Merge the decay gammas of an ion-mode run into lines.
-
-    Columns: E_MeV, intensity (gammas per 100 decays), error, sampling_weight, counts.
-    Attributes ``n_decays``, ``n_gammas`` and ``n_dropped`` are stored in ``table.attrs``.
-    """
+    """Merge an ion-mode run's gammas into lines (E_MeV, intensity per 100 decays, sampling_weight)."""
     if (boost_above is None) != (boost_factor is None):
         raise ValueError("boost_above and boost_factor go together")
     if boost_factor is not None and boost_factor <= 0:
@@ -142,12 +111,7 @@ def simulate_decays(
     long_lived: bool = False,
     seeds: tuple[int, int] = (12345, 67890),
 ) -> Path:
-    """Run the simulation in ion mode (a nucleus at rest on the skin, decayed by Geant4). Returns the ROOT file.
-
-    Give a built-in ``isotope`` (Bi214, Tl208, Pb214, Co60, K40) or any nucleus by ``Z`` and ``A``.
-    ``long_lived=True`` lifts Geant4's cut on very long half-lives (needed for e.g. K40 in recent Geant4).
-    The detector size does not change the emitted gammas; it only has to exist.
-    """
+    """Decay a nucleus with Geant4 (ion mode) and return the ROOT file. Give an isotope name or Z and A."""
     from xlzd.sim import g4
 
     if (Z is None) != (A is None):

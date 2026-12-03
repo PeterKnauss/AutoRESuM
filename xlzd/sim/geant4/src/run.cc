@@ -82,8 +82,7 @@ void MyRunAction::EndOfRunAction(const G4Run* run)
 {
     G4AnalysisManager* man = G4AnalysisManager::Instance();
 
-    // Run metadata row (ntuple 3). Geometry values are the detector's; /generator/radius and
-    // /generator/halfHeight must be set to the same numbers (the sweep scripts already do this).
+    // Run metadata row (ntuple 3), with the detector's geometry.
     const MyDetectorConstruction* det = static_cast<const MyDetectorConstruction*>(
         G4RunManager::GetRunManager()->GetUserDetectorConstruction());
     const MyRunOptions& opt = RunOptions();

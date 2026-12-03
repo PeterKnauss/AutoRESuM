@@ -1,12 +1,4 @@
-"""
-Visualization utilities for the XLZD CNP / shell workflow.
-
-This module is intentionally visualization-only.
-
-Shell definitions and shell assignment are owned by ``xlzd/model/targets/shell.py``.
-This file may construct a ShellConfig for a plot, but it does not independently
-implement shell boundaries or shell membership.
-"""
+"""Plots for CNP and MF-GP results. Shell definitions come from targets/shell.py."""
 
 from __future__ import annotations
 
@@ -54,12 +46,7 @@ def resolve_input_paths(
 def _load_plot_dataframe(
     inpath: str | Path | Sequence[str | Path],
 ) -> pd.DataFrame:
-    """
-    Load one or more CSV files for plotting.
-
-    This helper only creates quantities needed by the visualizations. It does
-    not define shells or assign shell labels.
-    """
+    """Load one or more CSV files for plotting."""
     csv_files = resolve_input_paths(inpath)
     if not csv_files:
         raise ValueError("No input files provided.")
@@ -91,7 +78,7 @@ def _mfgp_frame(result_or_frame):
 # -----------------------------------------------------------------------------
 # Plot Utilities
 # -----------------------------------------------------------------------------
-# Font sizes shared by the plots below. Raise these to make text larger everywhere.
+# Font sizes for every plot below.
 TITLE_FS = 18
 SUPTITLE_FS = 20
 LABEL_FS = 16
@@ -181,7 +168,7 @@ def _format_log_colorbar(cbar, vmin, vmax, n_ticks=5):
     cbar.ax.yaxis.set_major_formatter(FuncFormatter(format_tick))
     cbar.ax.minorticks_off()
 # -----------------------------------------------------------------------------
-# CHP Plots
+# CNP plots
 # -----------------------------------------------------------------------------
 def plot_shell_histogram(
     data: np.ndarray,
@@ -322,41 +309,14 @@ def plot_input_shell_occupancy(
     Z_max: float | None = None,
     z_center: float | None = None,
 ) -> None:
-    """
-    Plot the true shell occupancy of raw input events.
-
-    Shell construction and shell membership are delegated to
-    ``xlzd/model/targets/shell.py``.
-
-    Parameters
-    ----------
-    nshells:
-        Number of shell classes.
-    inpath:
-        Input CSV path, glob, or collection of paths.
-    outpath:
-        Output image path.
-    scale_power:
-        Shell scale power passed directly to ``ShellConfig``.
-    R_max, Z_max, z_center:
-        Optional detector geometry.
-
-        If omitted, the same geometry assumptions used by the original
-        visualization are retained:
-            R_max    = ceil(max event radius)
-            Z_max    = ceil(max z / 2)
-            z_center = Z_max
-    """
+    """Plot the true shell occupancy of simulation CSVs; geometry defaults to the data's extent around z = 0."""
     df = _load_plot_dataframe(inpath)
-
+    if z_center is None:
+        z_center = 0.0
     if R_max is None:
         R_max = float(np.ceil(df["r"].max()))
-
     if Z_max is None:
-        Z_max = float(np.ceil(df["z"].max() / 2.0))
-
-    if z_center is None:
-        z_center = float(Z_max)
+        Z_max = float(np.ceil(np.abs(df["z"] - z_center).max()))
 
     shell_cfg = ShellConfig(
         R_max=float(R_max),
@@ -368,8 +328,6 @@ def plot_input_shell_occupancy(
     )
     shell_cfg.validate()
 
-    # Centered-z calculation is shared preprocessing; shell definitions and
-    # assignments remain in xlzd/model/targets/shell.py.
     shell_df = add_centered_z_coordinate(
         df,
         float(z_center),
@@ -410,9 +368,7 @@ def plot_input_shell_occupancy(
         label="Shell occupancy",
     )
 
-    # Keep the same exponential overlay as the original visualization.
-    # A fit can fail for a degenerate / tiny dataset, in which case the
-    # occupancy plot remains useful by itself.
+    # Exponential overlay; skipped if the fit fails.
     try:
         amplitude, exponent = _exponential_regression(
             x_data,
@@ -600,11 +556,7 @@ def plot_mfgp_mean_uncertainty(
     x_lim=None,
     y_lim=None,
 ):
-    """Plot MF-GP predicted HF mean and relative 1-sigma uncertainty over a 2D grid.
-
-    The right panel shows ``100 * mf_std / |mf_prediction|`` (percent), i.e. the
-    uncertainty relative to the predicted mean at the same grid point. Axes are in mm.
-    """
+    """MF-GP mean and relative 1-sigma uncertainty (%) over a (detector_R, detector_Z) grid."""
     df = _mfgp_frame(grid_result)
 
     required = {x_col, y_col, "mf_prediction", "mf_std"}
@@ -624,8 +576,7 @@ def plot_mfgp_mean_uncertainty(
     mean_eps = _positive_plot_floor(mean)
     mean_plot = np.maximum(mean, mean_eps)
 
-    # Relative uncertainty (%) = sigma / |mean| at each grid point. Points where the
-    # mean is exactly zero (or non-finite) have no defined ratio and are left blank.
+    # Relative uncertainty (%); blank where the mean is zero.
     abs_mean = np.abs(mean)
     rel_pct = np.full_like(std, np.nan, dtype=float)
     np.divide(100.0 * std, abs_mean, out=rel_pct, where=(abs_mean > 0) & np.isfinite(std))

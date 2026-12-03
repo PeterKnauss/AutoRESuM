@@ -14,8 +14,7 @@ MyRunOptions& RunOptions()
 MyOptionsMessenger::MyOptionsMessenger(MyRunOptions* options)
 : fOptions(options)
 {
-    // The /generator/ and /detector/ directories already exist (created by the G4GenericMessengers
-    // in MyPrimaryGenerator and MyDetectorConstruction); these commands are added to them.
+    // Adds commands to the existing /generator/ and /detector/ directories.
     fModeCmd = new G4UIcmdWithAString("/generator/mode", this);
     fModeCmd->SetGuidance("Primary source: mono = one fixed 2.447 MeV gamma per event (original behaviour);");
     fModeCmd->SetGuidance("lines = one gamma per event with the energy drawn from a line table (default);");

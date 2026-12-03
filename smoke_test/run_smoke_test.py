@@ -1,17 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end smoke test: tiny sweep -> shell and energy targets (prepare, CNP, MF-GP, holdout).
-
-Uses its own configs (smoke_test/configs/) and its own run folder (outputs/smoke_test/ or
-outputs/smoke_test_fake/), which is deleted and rebuilt on every run. Nothing outside those is touched,
-except that a missing Geant4 build is built first.
-
-    python smoke_test/run_smoke_test.py                 # real Geant4
-    python smoke_test/run_smoke_test.py --fake-geant4   # no Geant4 needed: toy ROOT files, tests the Python side
-    python smoke_test/run_smoke_test.py --targets shell # only one target
-
-Exit code 0 means every stage ran and wrote its outputs. The metrics are printed but not judged: a smoke
-test checks that things run, not that the model is good.
-"""
+"""End-to-end test on a few small geometries. Usage: python smoke_test/run_smoke_test.py [--fake-geant4] [--targets shell energy]"""
 
 from __future__ import annotations
 
@@ -60,7 +48,7 @@ def main() -> int:
         stage("build Geant4", g4.build, setup=run.geant4_setup, cmake_args=run.machine.get("cmake_args", []))
     log = stage("sweep", run_sweep, run, n_workers=args.workers)
     assert (run.train_data / "file_manifest.csv").exists() and (run.holdout_data / "file_manifest.csv").exists()
-    print(log[["filename", "n_events", "clusters_kept", "dropped_fraction"]].to_string(index=False))
+    print(log[["filename", "n_events", "clusters", "clusters_below_min_energy"]].to_string(index=False))
 
     modules = {"shell": shell, "energy": energy}
     summary = {}

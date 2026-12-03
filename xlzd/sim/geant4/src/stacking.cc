@@ -23,8 +23,7 @@ G4ClassificationOfNewTrack MyStackingAction::ClassifyNewTrack(const G4Track* tra
     const G4VProcess* creator = track->GetCreatorProcess();
     if(!creator) return fUrgent;
 
-    // Diagnostic: print each creator process once (shows the exact process name used by this Geant4 version;
-    // in ion mode "RadioactiveDecay" must appear, otherwise this action does nothing)
+    // Print each creator process once; in ion mode "RadioactiveDecay" must appear.
     static thread_local std::vector<const G4VProcess*> seen;
     if(std::find(seen.begin(), seen.end(), creator) == seen.end())
     {
@@ -48,8 +47,7 @@ G4ClassificationOfNewTrack MyStackingAction::ClassifyNewTrack(const G4Track* tra
         return fUrgent;
     }
 
-    // Daughter nuclei: keep excited states (they de-excite by gamma emission), drop ground states
-    // (e.g. Po-214, which would alpha-decay, and the long-lived Pb-210 further down the chain)
+    // Keep excited daughter nuclei (they emit gammas); drop ground states such as Po-214.
     if(def->GetParticleType() == "nucleus")
     {
         const G4Ions* ion = dynamic_cast<const G4Ions*>(def);

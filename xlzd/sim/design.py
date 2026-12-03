@@ -1,9 +1,4 @@
-"""Detector geometries to simulate: Latin hypercube samples in (LXe mass, aspect ratio).
-
-Mass is sampled linearly, aspect ratio (half-height / radius) log-uniformly, then converted to radius and
-half-height in whole millimetres. Each [[sets]] entry in configs/sim.toml is sampled with its own seed
-(design.seed + its position in the list), so adding a set at the end leaves earlier sets unchanged.
-"""
+"""Detector geometries to simulate: Latin hypercube in LXe mass and aspect ratio."""
 
 from __future__ import annotations
 

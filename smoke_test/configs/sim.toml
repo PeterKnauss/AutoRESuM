@@ -35,6 +35,6 @@ line_table = "Bi214_lines.txt"
 energy_cut_keV = 0.05
 random_seed = 2026
 
-[convert]
-cluster_distance_mm = 5.0
-etpc_min = 0.01
+[clustering]
+distance_mm = 5.0       # deposits closer than this in one event form one cluster
+min_energy_MeV = 0.01   # clusters below this are not written

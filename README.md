@@ -16,10 +16,10 @@ configs/energy/  ──► 03_energy ──► prepare → CNP → MF-GP → hol
 ```
 configs/            every setting, one file per stage
   paths.toml          machine paths (outputs folder, geant4.sh); override per machine in paths.local.toml
-  sim.toml            geometry design, events per set, source, conversion cuts
+  sim.toml            geometry design, events per set, source, clustering
   shell/, energy/     target.toml (labels, split, blocks, loss), cnp.toml, mfgp.toml
 xlzd/               the package (pip install -e .)
-  sim/                Geant4 source (geant4/), line tables, build, design, sweep, clustering, conversion
+  sim/                Geant4 source (geant4/), line tables, build, design, sweep, clustering, manifests
   model/              cnp.py, mfgp.py (physics-agnostic), losses.py, plotting.py
     targets/          shell.py, energy.py (physics layers) + common.py (what they share)
   shared/             paths and run layout, config, I/O, coordinates
@@ -72,17 +72,17 @@ shell.predict_holdout(run)
 
 ## Simulation data
 
-For each geometry the sweep runs Geant4, clusters deposits within 5 mm, then **converts the CSV in place**,
-so only one copy is kept:
+For each geometry the sweep runs Geant4 and clusters deposits within 5 mm. Clusters below `min_energy_MeV`
+(0.01) are not written. The CSV `R<r>_H<h>_F<fidelity>.csv` goes straight to `sim/train/` or `sim/holdout/`,
+and its row (`filename, R, Z, z_center, fidelity`) is added to that folder's `file_manifest.csv`. The ROOT file
+is deleted.
 
-- shifts `z` and `sz` up by the half-height (the simulation is centred on the origin; the model uses
-  bottom-origin data with the centre at `z_center = H`),
-- drops clusters with `r > R`, `z < 0`, `z > 2H`, or `ETPC < etpc_min` (0.01 MeV),
-- writes `R<r>_H<h>_F<fidelity>.csv` and adds the row `filename, R, Z, z_center, fidelity` to
-  `file_manifest.csv`.
+Coordinates stay as simulated: centred on the origin, so `z_center = 0`. The model only uses distances from
+`z_center`, so no conversion is needed. Older bottom-origin data also works, provided its manifest says
+`z_center = H`.
 
-Holdout geometries go to `sim/holdout/` and never enter training. `sim/design.csv` lists every geometry, and
-`sim/sweep_log.csv` records events, clusters kept, timing and random seeds for each one.
+`sim/design.csv` lists every geometry, and `sim/sweep_log.csv` records events, clusters, timing and seeds
+for each one. Holdout geometries are never trained on.
 
 **Source.** `source_mode` in `sim.toml`: `lines` (default; one gamma per event drawn from a line table),
 `mono` (2.447 MeV), or `ion` (Geant4 decays a nucleus). Line tables live in `xlzd/sim/line_tables/`, and

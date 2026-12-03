@@ -1,10 +1,4 @@
-"""Build the Geant4 executable and run macros with it.
-
-The binary is architecture-specific, so each machine builds its own copy into
-``xlzd/sim/build/<os>_<arch>/XLZD_LXe`` (gitignored). Geant4 needs its environment (geant4-config on PATH,
-G4*DATA variables). Either start Jupyter from a shell that sourced geant4.sh, or set ``geant4_setup`` in
-configs/paths.toml (or paths.local.toml) and every command here sources it first.
-"""
+"""Build the Geant4 executable for this machine and run macros with it."""
 
 from __future__ import annotations
 
@@ -77,11 +71,7 @@ def _run(cmd: Sequence[str], *, cwd: Path, setup: Path | None, log_path: Path | 
 
 
 def build(*, setup: Path | None = None, cmake_args: Sequence[str] = (), jobs: int | None = None, clean: bool = False) -> Path:
-    """Configure and compile the simulation for this machine. Returns the executable path.
-
-    clean=True deletes the build folder first (needed after adding or removing .cc files, since
-    CMakeLists.txt collects sources with a glob at configure time).
-    """
+    """Configure and compile the simulation; returns the executable. Use clean=True after adding or removing .cc files."""
     out = build_dir()
     if clean and out.exists():
         shutil.rmtree(out)

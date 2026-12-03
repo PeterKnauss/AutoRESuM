@@ -1,1 +1,1 @@
-"""Geant4 build, geometry design, sweep, clustering and conversion to the CSVs the model reads."""
+"""Geant4 build, geometry design, sweep and clustering into the CSVs the model reads."""

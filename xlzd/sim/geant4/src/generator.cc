@@ -21,9 +21,7 @@ namespace
         G4Exception(where, "XLZD001", FatalException, message.c_str());
     }
 
-    // PROVISIONAL built-in tables: major gamma lines, intensity in % per decay, from ENSDF values as
-    // remembered when this was written (not generated from Geant4's own decay data).
-    // Regenerate with:  /generator/mode ion  ->  make_line_table.py  ->  /generator/spectrumFile
+    // Provisional hand-entered tables (intensity in % per decay). For production use a file from notebooks/line_tables.ipynb.
     std::vector<Line> BuiltInLines(const G4String& isotope)
     {
         std::vector<Line> table;
@@ -259,8 +257,7 @@ void MyPrimaryGenerator::GeneratePrimaries(G4Event* anEvent)
     }
     fParticleGun->SetParticleMomentumDirection(direction);
 
-    // Energy: fixed 2.447 MeV (mono) or one line drawn from the table (lines). Drawn after position
-    // and direction so that mono mode consumes the random numbers exactly as the original generator did.
+    // Energy is drawn last so mono mode uses the random stream exactly like the original generator.
     G4double energy = 2447.*keV;
     G4double weight = 1.;
     if(fCfg.mode == "lines")

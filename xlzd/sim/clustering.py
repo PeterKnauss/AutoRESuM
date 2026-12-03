@@ -1,10 +1,4 @@
-"""Cluster the per-step deposits of a simulation ROOT file into per-event clusters and write them as CSV.
-
-Deposits within ``distance`` (default 5 mm) of each other in one event are merged into one cluster at their
-energy-weighted centroid. Output columns: clusterID, eventID, sx, sy, sz, x, y, z, ETPC, nDeposits, nTracks,
-then E0, dirX, dirY, dirZ, weight, nGamma, eGammaSum from the LXeEvents tree. Coordinates are as simulated
-(centred on the origin); xlzd.sim.convert shifts them for the model.
-"""
+"""Merge a ROOT file's deposits into 5 mm clusters per event and write them as CSV."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import csv
@@ -20,11 +14,7 @@ EVENT_TREE_NAME = "LXeEvents"
 RUN_TREE_NAME = "LXeRun"
 
 def _stage_lxe_chunk(db, batch):
-    """Save a reading chunk with consistent event IDs.
-
-    Events are keyed by the Geant4 event number when the deposits tree has an eventID branch. Files from the
-    earlier simulation have no such branch; those events are keyed by the exact source position as before.
-    """
+    """Store one chunk of deposits, keyed by Geant4 event ID (or source position in old files)."""
     if any(not np.isfinite(values).all() for values in batch.values()):
         raise ValueError("Input contains nonfinite values")
     if (batch["ETPC"] <= 0).any():
@@ -109,11 +99,7 @@ def _create_schema(db, keyed_by_event_id):
     """)
 
 def _merge_event_info(db, input_path, chunk_size):
-    """Copy E0, direction, weight and decay-gamma counts from the LXeEvents tree into the staged events.
-
-    Returns (events emitted, summed weight over all emitted events) or None if the file has no LXeEvents tree.
-    Every event that has deposits must have a row there.
-    """
+    """Copy per-event info from LXeEvents into the staged events. Returns (events emitted, summed weight), or None without LXeEvents."""
     needed = ["eventID", *EVENT_INFO_COLUMNS]
     n_emitted = 0
     sum_weight = 0.0
@@ -213,12 +199,13 @@ def _cluster_lxe_event(db, event_id, distance):
     np.testing.assert_allclose(sums.sum(), energy.sum(), rtol=1e-12, atol=0)
     return sums, centers, counts, track_counts
 
-def _write_lxe_clusters(db, outpath, distance):
+def _write_lxe_clusters(db, outpath, distance, min_energy=0.0):
     """Write each completed event directly to the output CSV."""
     fields = ["clusterID", "eventID", "sx", "sy", "sz", "x", "y", "z", "ETPC", "nDeposits", "nTracks"]
     fields += EVENT_INFO_COLUMNS    # appended after the original columns, so existing readers see the same first 11
     n_events = 0
     n_clusters = 0
+    n_below = 0
     events = db.execute("SELECT id,sx,sy,sz,E0,dirX,dirY,dirZ,weight,nGamma,eGammaSum FROM events ORDER BY id")
 
     def _value(v):
@@ -230,30 +217,19 @@ def _write_lxe_clusters(db, outpath, distance):
         for event_id, sx, sy, sz, e0, dir_x, dir_y, dir_z, weight, n_gamma, e_gamma_sum in events:
             sums, centers, counts, track_counts = _cluster_lxe_event(db, event_id, distance)
             info = [_value(e0), _value(dir_x), _value(dir_y), _value(dir_z), weight, n_gamma, e_gamma_sum]
+            kept = np.flatnonzero(sums >= min_energy)
+            n_below += len(sums) - len(kept)
             writer.writerows(
-                [n_clusters + k, n_events, sx, sy, sz, *centers[k], total, int(counts[k]), int(track_counts[k]), *info]
-                for k, total in enumerate(sums))
-            n_clusters += len(sums)
+                [n_clusters + j, n_events, sx, sy, sz, *centers[k], sums[k], int(counts[k]), int(track_counts[k]), *info]
+                for j, k in enumerate(kept))
+            n_clusters += len(kept)
             n_events += 1
 
-    return n_events, n_clusters
+    return n_events, n_clusters, n_below
 
 def cluster_lxe_csv(input_path, outpath, distance=5.0, chunk_size=50000,
-                    tree_name="LXeDeposits", write_meta=True):
-    """Cluster complete events using temporary disk storage and save a CSV.
-
-    Events are identified by the Geant4 event number (eventID branch) when the file has one, otherwise by the
-    exact source position (files from the earlier simulation). Different tracks may merge.
-    distance uses input coordinate units; connected chains can extend farther.
-    Temporary files stay beside the input and are removed afterward.
-    Memory scales with one reading chunk or one event. Output is overwritten.
-
-    The first 11 CSV columns are unchanged; E0, dirX, dirY, dirZ, weight, nGamma and eGammaSum are appended
-    (from the LXeEvents tree; old files get E0 from the deposits, NaN directions, weight 1 and zero gammas).
-    eventID counts the events that have deposits, 0..nEvents-1.
-    With write_meta a <outpath stem>.meta.json is written beside the CSV with the number of emitted events
-    (needed to normalise efficiencies), the summed weights and the LXeRun settings.
-    """
+                    tree_name="LXeDeposits", write_meta=True, min_energy=0.0):
+    """Cluster every event in a ROOT file and write one CSV row per cluster. Clusters below min_energy (MeV) are not written."""
     input_path = Path(input_path).expanduser().resolve()
     outpath = Path(outpath).expanduser().resolve()
     if input_path == outpath:
@@ -275,7 +251,7 @@ def cluster_lxe_csv(input_path, outpath, distance=5.0, chunk_size=50000,
             n_deposits = _stage_lxe_file(db, input_path, tree_name, chunk_size)
             event_totals = _merge_event_info(db, input_path, chunk_size) if keyed_by_event_id else None
             sum_weight_deposit = db.execute("SELECT SUM(weight) FROM events").fetchone()[0]
-            n_events, n_clusters = _write_lxe_clusters(db, outpath, distance)
+            n_events, n_clusters, n_below = _write_lxe_clusters(db, outpath, distance, min_energy)
         finally:
             db.close()
 
@@ -284,6 +260,7 @@ def cluster_lxe_csv(input_path, outpath, distance=5.0, chunk_size=50000,
         "nDeposits": n_deposits,
         "nEvents": n_events,
         "nClusters": n_clusters,
+        "nClustersBelowMinEnergy": n_below,
         "nEventsEmitted": None if event_totals is None else event_totals[0],
         "sumWeightsEmitted": None if event_totals is None else event_totals[1],
         "sumWeightsWithDeposit": sum_weight_deposit,

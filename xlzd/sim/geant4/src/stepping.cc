@@ -23,8 +23,7 @@ void MySteppingAction::UserSteppingAction(const G4Step* step)
         G4double edep = step->GetTotalEnergyDeposit();
     if(edep <= 0.) return;
 
-    // Event-level total energy deposited in the LXe (written to the LXeEvents ntuple);
-    // counted before the energy cut so it does not depend on /detector/energyCut
+    // Total LXe energy per event, counted before the energy cut
     EventInfo().eLXe += edep/MeV;
 
     // Energy cut, skip deposits below the threshold set by /detector/energyCut
@@ -50,8 +49,7 @@ void MySteppingAction::UserSteppingAction(const G4Step* step)
     G4ThreeVector depPos = step->GetPreStepPoint()->GetPosition();
     if(RunOptions().correctDepositPosition)
     {
-        // optional (/detector/correctDepositPosition true): a gamma deposits where it interacts (post-step point),
-        // charged tracks deposit along the step (midpoint)
+        // Gammas: post-step point; charged tracks: step midpoint
         const G4ThreeVector postPos = step->GetPostStepPoint()->GetPosition();
         if(step->GetTrack()->GetParticleDefinition()->GetPDGCharge() == 0.) depPos = postPos;
         else depPos = 0.5*(depPos + postPos);
@@ -63,7 +61,7 @@ void MySteppingAction::UserSteppingAction(const G4Step* step)
     // Deposit energy
     G4double ETPC = edep/MeV;
 
-    // Fill ntuple (new outputs added 7/24)
+    // Fill ntuple
 // Momentum direction
 G4ThreeVector momDir = step->GetPreStepPoint()->GetMomentumDirection();
 G4double px = momDir.x();

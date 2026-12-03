@@ -8,9 +8,7 @@ class G4UIcmdWithAString;
 class G4UIcmdWithAnInteger;
 class G4UIcmdWithABool;
 
-// Run-time options added for the decay-based source modes.
-// Every option has a default; only the source mode itself changes behaviour relative to the
-// original simulation ("lines" is the new default, "mono" reproduces the old primaries exactly).
+// Run-time source options (/generator/mode etc.). "mono" reproduces the original primaries exactly.
 struct MyRunOptions
 {
     G4String mode = "lines";        // mono | lines | ion
