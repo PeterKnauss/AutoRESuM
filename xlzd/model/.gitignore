@@ -1,0 +1,33 @@
+.vscode/
+n cache
+__pycache__/
+*.py[cod]
+
+# Jupyter
+.ipynb_checkpoints/
+**/.ipynb_checkpoints/
+
+# Simulation / ML data
+data/**/
+outputs/**/
+**/*Results
+
+# Generated data files
+*.h5
+*.root
+
+# Model checkpoints
+*.pth
+*.ckpt
+*.joblib
+
+# Logs / temporary files
+*.log
+*.tmp
+*.swp
+
+# OS/editor junk
+.DS_Store
+Thumbs.db
+.vscode/
+
