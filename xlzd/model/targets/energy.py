@@ -1,67 +1,71 @@
-"""Energy-deposition physics head for CNP/MF-GP workflows.
-The CNP learns inner-detector energy spectra; the MF-GP learns ROI efficiency.
+"""Energy target: label each event by the energy it deposits inside an inner (fiducial) volume.
+
+CNP:   (geometry, source position, direction, E0) -> P(inner-volume energy bin)   ordered classes
+MF-GP: geometry -> P(inner-volume energy inside the ROI target_energy ± target_half_width)
+
+Stages (each takes a Run and reads configs/energy/*.toml):
+    prepare(run) -> train_cnp(run) -> predict_cnp(run, split) -> train_mfgp(run) -> validate_mfgp(run)
+    predict_holdout(run)
 """
 from __future__ import annotations
 
-import json
 import shutil
-import sys
 import time
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import Callable, Iterable, Iterator, Optional, Sequence
+
 import h5py
 import numpy as np
 import pandas as pd
 from tqdm.auto import tqdm
 
-try:
-    import tomllib
-except ModuleNotFoundError:
-    import tomli as tomllib
+from xlzd.model import cnp, mfgp
+from xlzd.model.losses import inverse_frequency_class_weights, ordinal_classification_loss
+from xlzd.model.targets.common import (
+    DIRECTION_HEADERS,
+    E0_REF,
+    ENERGY_INPUT_HEADERS,
+    PHI_HEADERS,
+    POSITION_HEADERS,
+    RAW_DIRECTION_COLUMNS,
+    SIM_INPUT_COLUMNS,
+    THETA_HEADERS,
+    HFValidationSplitConfig,
+    HoldoutResult,
+    _as_h5_array,
+    _prediction_meta_array,
+    _validate_fidelity_series,
+    add_local_direction_features,
+    build_cnp_inputs,
+    cnp_prediction_settings,
+    cnp_training_kwargs,
+    get_manifest_file_path,
+    iter_pool_blocks,
+    load_file_manifest,
+    plan_all_rows,
+    plan_pool_blocks,
+    predict_mfgp_grid,
+    scale_extra_inputs,
+    split_hf_training_validation,
+    split_hf_training_validation_indices,
+    uses_full_epochs,
+)
+from xlzd.shared.config import EVENT_ID_COLUMN, FileLoadConfig, OutputConfig, SamplingConfig
+from xlzd.shared.coords import INITIAL_Z_FROM_CENTER_COLUMN, Z_FROM_CENTER_COLUMN, add_centered_z_coordinate
+from xlzd.shared.io import load_event_file, save_dataframe
+from xlzd.shared.paths import MANIFEST_NAME, Run, TargetPaths
+from xlzd.shared.timing import finish_stage, log_stage
 
-def find_repo_root(start: Path | None=None) -> Path:
-    """Find the repository root containing the generic CNP and MF-GP modules."""
-    start = (start or Path.cwd()).resolve()
-    for candidate in [start, *start.parents]:
-        if (candidate / 'cnp.py').exists() and (candidate / 'mfgp.py').exists():
-            return candidate
-    raise RuntimeError('Could not find the XLZD repo root from the current working directory.')
-REPO_ROOT = find_repo_root()
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-from common.config import DEFAULT_FILE_STEMS, EVENT_ID_COLUMN, FileLoadConfig, OutputConfig, SamplingConfig
-from common.dataset import split_pool_into_blocks
-from common.io_utils import load_event_file, save_dataframe
-from common.pipeline_utils import finish_stage, log_stage
-from common.theta import INITIAL_Z_FROM_CENTER_COLUMN, Z_FROM_CENTER_COLUMN, add_centered_z_coordinate
-import cnp
-import mfgp
-
+TARGET = 'energy'
 TARGET_COLUMN = 'energy_bin'
 FIDUCIAL_ENERGY_COLUMN = 'fiducial_energy'
 TOTAL_ENERGY_COLUMN = 'total_deposited_energy'
-THETA_HEADERS = ['detector_R', 'detector_Z']
-POSITION_HEADERS = ['s_r', 's_z_from_center']
-DIRECTION_HEADERS = ['dir_r', 'dir_z']
-ENERGY_INPUT_HEADERS = ['E0']
-PHI_HEADERS = [*POSITION_HEADERS, *DIRECTION_HEADERS, *ENERGY_INPUT_HEADERS]
-RAW_DIRECTION_COLUMNS = ['dirX', 'dirY', 'dirZ']
-SIM_INPUT_COLUMNS = [*RAW_DIRECTION_COLUMNS, 'E0', 'weight']  # required in every simulation CSV
-E0_REF = 2.5  # MeV; scale applied to the E0 input so it is O(1)
-MANIFEST_NAME = 'file_manifest.csv'
 
 # -----------------------------------------------------------------------------
 # Utilities
 
-@dataclass
-class HFValidationSplitConfig:
-    validation_fraction: float = 0.4
-    random_seed: int = 42
-    def validate(self) -> None:
-        if not 0.0 < self.validation_fraction < 1.0:
-            raise ValueError(f'Validation Fraction must be between 0 and 1, got {self.validation_fraction}')
 @dataclass(slots=True)
 class EnergyConfig:
     """Physics configuration for fiducial-volume energy binning."""
@@ -139,11 +143,8 @@ class PreparationConfig:
     sampling: SamplingConfig
     energy: EnergyConfig
     output: OutputConfig
-    manifest_name: str = MANIFEST_NAME
     def validate(self) -> None:
         self.split.validate()
-        if not str(self.manifest_name).strip():
-            raise ValueError('manifest must be non-empty')
         for section in (self.file_load, self.sampling, self.energy, self.output):
             validate = getattr(section, 'validate', None)
             if callable(validate):
@@ -164,40 +165,6 @@ class EnergyEventBlock:
     energy_bin: np.ndarray
     event_index: np.ndarray
     valid_events: pd.DataFrame
-def _validate_fidelity_series(values: pd.Series, *, context: str) -> pd.Series:
-    numeric = pd.to_numeric(values, errors='coerce')
-    invalid_numeric = numeric.isna() | ~np.isfinite(numeric.to_numpy(dtype=float))
-    non_integer = numeric.notna() & ~np.isclose(numeric.to_numpy(dtype=float), np.rint(numeric.to_numpy(dtype=float)))
-    invalid_binary = numeric.notna() & ~numeric.isin({0, 1})
-    invalid = invalid_numeric | non_integer | invalid_binary
-    if invalid.any():
-        bad_rows = values.index[invalid].tolist()
-        bad_values = values.loc[invalid].tolist()
-        raise ValueError(f'{context} contains invalid fidelity values at rows {bad_rows}: {bad_values}. Fidelity must be exactly 0 (low fidelity) or 1 (high fidelity).')
-    return numeric.astype(np.int32)
-def _as_h5_array(value: object) -> np.ndarray:
-    arr = np.asarray(value)
-    if arr.dtype.kind in {'U', 'O'}:
-        arr = arr.astype('S')
-    return arr
-def block_range(blocks: Sequence[pd.DataFrame]) -> tuple[int, int]:
-    if not blocks:
-        return (0, 0)
-    sizes = [len(block) for block in blocks]
-    return (int(min(sizes)), int(max(sizes)))
-def _prediction_meta_array(meta: dict[str, np.ndarray], key: str, n_events: int, *, file_path: Path) -> np.ndarray:
-    if key not in meta:
-        raise ValueError(f'{file_path.name}: missing required metadata field {key!r}')
-    values = np.asarray(meta[key]).reshape(-1)
-    if len(values) == 1 and n_events != 1:
-        values = np.repeat(values[0], n_events)
-    if len(values) != n_events:
-        raise ValueError(f'{file_path.name}: metadata {key!r} has {len(values)} values for {n_events} events')
-    if values.dtype.kind == 'S':
-        values = np.char.decode(values, 'utf-8')
-    elif values.dtype.kind == 'O':
-        values = np.asarray([value.decode('utf-8') if isinstance(value, (bytes, np.bytes_)) else value for value in values])
-    return values
 def print_summary(
     *, files_loaded: list[Path], total_rows_loaded: int, total_events_prepared: int,
     lf_training_pool: pd.DataFrame | np.ndarray, hf_training_pool: pd.DataFrame | np.ndarray,
@@ -219,68 +186,34 @@ def print_summary(
     for label, info in block_summaries.items():
         size_range = info['size_range']
         print(f"{label}: blocks={info['block_count']}, block_size_range={size_range[0]}-{size_range[1]}, unused_leftover_rows={info['leftover_rows']}")
-def load_config(path: str | Path) -> dict:
-    """Load a JSON or TOML configuration file."""
-    path = Path(path)
-    if not path.exists():
-        raise FileNotFoundError(f'Config file does not exist at {path}')
-    suffix = path.suffix.lower()
-    if suffix == '.json':
-        with path.open('r', encoding='utf-8') as f:
-            return json.load(f)
-    if suffix == '.toml':
-        with path.open('rb') as f:
-            return tomllib.load(f)
-    raise ValueError(f'Unsupported config format {suffix!r}. Expected json or toml')
-def load_file_manifest(input_dir: Path, manifest_name: str=MANIFEST_NAME) -> pd.DataFrame:
-    """Load and validate detector geometry and fidelity metadata."""
-    manifest_path = input_dir / manifest_name
-    if not manifest_path.exists():
-        raise FileNotFoundError(f'Missing manifest file {manifest_path}')
-    manifest = pd.read_csv(manifest_path, na_values=['', 'None', 'none', 'NULL', 'null', 'NaN', 'nan'], keep_default_na=True)
-    required = {'filename', 'R', 'Z', 'z_center', 'fidelity'}
-    missing = required - set(manifest.columns)
-    if missing:
-        raise ValueError(f'Manifest is missing required columns {sorted(missing)}')
-    manifest = manifest.copy()
-    manifest['filename'] = manifest['filename'].astype(str).str.strip()
-    for column in ('R', 'Z', 'z_center'):
-        manifest[column] = pd.to_numeric(manifest[column], errors='coerce')
-    manifest['fidelity'] = _validate_fidelity_series(manifest['fidelity'], context='file_manifest.csv')
-    if manifest[['R', 'Z', 'z_center']].isna().any().any():
-        raise ValueError('Manifest contains missing/non-numeric R, Z, or z_center values')
-    if manifest['filename'].isna().any() or (manifest['filename'] == '').any():
-        raise ValueError('Manifest contains missing filename values')
-    manifest['R'] = manifest['R'].astype(float)
-    manifest['Z'] = manifest['Z'].astype(float)
-    manifest['z_center'] = manifest['z_center'].astype(float)
-    manifest['fidelity'] = manifest['fidelity'].astype(np.int32)
-    return manifest
-def get_manifest_file_path(input_dir: Path, file_name: str) -> Path:
-    path = input_dir / file_name
-    if not path.exists():
-        raise FileNotFoundError(f'Manifest entry points to missing file {path}')
-    if not path.is_file():
-        raise FileNotFoundError(f'Manifest entry is not a file {path}')
-    return path
-def build_config(config_path: str | Path) -> PreparationConfig:
-    """Build the energy preparation configuration from disk."""
-    config_path = Path(config_path)
-    raw = load_config(config_path)
+def energy_config_from_raw(raw: dict) -> EnergyConfig:
+    """Geometry-independent energy settings ([energy] in target.toml)."""
+    energy = raw.get('energy', {})
+    cfg = EnergyConfig(
+        R_max=None,
+        Z_max=None,
+        z_center=None,
+        inner_fraction=float(energy.get('inner_fraction', 0.1)),
+        n_energy_bins=int(energy.get('n_energy_bins', 100)),
+        energy_min=float(energy.get('energy_min', 0.0)),
+        energy_max=float(energy.get('energy_max', 2.5)),
+        energy_column=str(energy.get('energy_column', 'ETPC')),
+        energy_unit=str(energy.get('energy_unit', 'MeV')),
+        target_energy=float(energy.get('target_energy', 2.4)),
+        target_half_width=float(energy.get('target_half_width', 0.1)),
+    )
+    cfg.validate()
+    return cfg
+def build_config(raw: dict, *, input_dir: Path, output_dir: Path) -> PreparationConfig:
+    """Preparation settings from configs/energy/target.toml; input/output folders come from the run."""
     data = raw.get('data', {})
     split = raw.get('split', {})
     blocks = raw.get('blocks', {})
-    energy = raw.get('energy', {})
     if 'validation_fraction' not in split:
         raise ValueError('Config must define validation_fraction under [split]')
-    if 'input_dir' not in data:
-        raise ValueError('Config must define input_dir under [data]')
-    if 'output_dir' not in data:
-        raise ValueError('Config must define output_dir under [data]')
     config = PreparationConfig(
         file_load=FileLoadConfig(
-            input_dir=Path(data['input_dir']),
-            file_stems=data.get('file_stems', list(DEFAULT_FILE_STEMS)),
+            input_dir=Path(input_dir),
             max_rows_per_file=data.get('max_rows_per_file'),
         ),
         split=HFValidationSplitConfig(
@@ -293,24 +226,11 @@ def build_config(config_path: str | Path) -> PreparationConfig:
             validation_block_size=None if blocks.get('validation_block_size') is None else int(blocks['validation_block_size']),
             progress=bool(blocks.get('progress', True)),
         ),
-        energy=EnergyConfig(
-            R_max=None,
-            Z_max=None,
-            z_center=None,
-            inner_fraction=float(energy.get('inner_fraction', 0.1)),
-            n_energy_bins=int(energy.get('n_energy_bins', 100)),
-            energy_min=float(energy.get('energy_min', 0.0)),
-            energy_max=float(energy.get('energy_max', 2.5)),
-            energy_column=str(energy.get('energy_column', 'ETPC')),
-            energy_unit=str(energy.get('energy_unit', 'MeV')),
-            target_energy=float(energy.get('target_energy', 2.4)),
-            target_half_width=float(energy.get('target_half_width', 0.1)),
-        ),
+        energy=energy_config_from_raw(raw),
         output=OutputConfig(
-            output_dir=Path(data['output_dir']),
+            output_dir=Path(output_dir),
             output_format=str(data.get('output_format', 'csv')),
         ),
-        manifest_name=str(data.get('manifest', MANIFEST_NAME)),
     )
     config.validate()
     return config
@@ -412,30 +332,6 @@ def validate_energy_binning(events: pd.DataFrame, energy_cfg: EnergyConfig, *, s
             'an energy-unit mismatch (for example keV settings applied to MeV data). Adjust [energy].energy_min, '
             'energy_max, target_energy, and target_half_width to the same units as the raw energy column.'
         )
-def add_local_direction_features(df: pd.DataFrame) -> pd.DataFrame:
-    """Rotate the lab-frame source direction into the detector's symmetry frame.
-
-    dir_r: component along the source's outward radial direction (negative = pointing inward).
-    dir_z: dirZ with its sign flipped for sources below z_center (negative = toward the midplane).
-    The tangential component is fixed by the unit norm up to sign, so it is not an input.
-    """
-    sx, sy = (df[c].to_numpy(dtype=float) for c in ('sx', 'sy'))
-    dx, dy, dz = (df[c].to_numpy(dtype=float) for c in RAW_DIRECTION_COLUMNS)
-    s_r = np.hypot(sx, sy)
-    on_axis = s_r <= 1e-9
-    radial = np.where(on_axis, np.hypot(dx, dy), (dx * sx + dy * sy) / np.where(on_axis, 1.0, s_r))
-    side = np.where(df['s_z_signed'].to_numpy(dtype=float) < 0.0, -1.0, 1.0)
-    out = df.copy()
-    out['dir_r'] = radial
-    out['dir_z'] = dz * side
-    return out
-def scale_extra_inputs(values: np.ndarray, headers: Sequence[str]) -> np.ndarray:
-    """Scale non-position CNP inputs (direction cosines are already O(1); E0 is divided by E0_REF)."""
-    out = np.asarray(values, dtype=np.float32).copy()
-    for j, name in enumerate(headers):
-        if name == 'E0':
-            out[:, j] /= np.float32(E0_REF)
-    return out
 def build_energy_event_block(*, block_df: pd.DataFrame, energy_cfg: EnergyConfig, feature_columns: Sequence[str]=PHI_HEADERS, keep_event_data: bool=True) -> EnergyEventBlock:
     """Build energy-bin targets for inner-hit events and retain hit-count metadata."""
     required = {EVENT_ID_COLUMN, 'sx', 'sy', 'sz', 'x', 'y', 'z', energy_cfg.energy_column}
@@ -531,60 +427,6 @@ def compact_energy_events(events: pd.DataFrame, *, source_categories: Sequence[s
         values = events['source_file'].astype(str)
         data['source_file'] = pd.Categorical(values, categories=list(source_categories)) if source_categories is not None else values.astype('category')
     return pd.DataFrame(data)
-def split_hf_training_validation_indices(events: pd.DataFrame, *, validation_fraction: float, random_seed: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Index version of the LF/HF split: returns row positions into ``events`` instead of copies.
-
-    Same seeded permutation as before, so each pool holds exactly the same rows in the same order.
-    """
-    if 'fidelity' not in events.columns:
-        raise ValueError('Events are missing the fidelity column')
-    fidelity = _validate_fidelity_series(events['fidelity'], context='Prepared events').to_numpy()
-    if not 0.0 < float(validation_fraction) < 1.0:
-        raise ValueError('Validation fraction must be between 0 and 1')
-    lf_rows = np.flatnonzero(fidelity == 0)
-    hf_rows = np.flatnonzero(fidelity == 1)
-    if hf_rows.size == 0:
-        raise ValueError('No HF events were found')
-    n_hf = int(hf_rows.size)
-    if n_hf < 2:
-        raise ValueError('At least two HF events are required')
-    n_validation = int(round(n_hf * float(validation_fraction)))
-    n_validation = min(max(1, n_validation), n_hf - 1)
-    rng = np.random.default_rng(int(random_seed))
-    order = rng.permutation(n_hf)
-    hf_validation_rows = hf_rows[order[:n_validation]]
-    hf_training_rows = hf_rows[order[n_validation:]]
-    print(f'[split] LF training (fidelity=0): {len(lf_rows):,}')
-    print(f'[split] HF training (fidelity=1): {len(hf_training_rows):,}')
-    print(f'[split] HF validation (fidelity=1): {len(hf_validation_rows):,} ({validation_fraction:.2%} requested)')
-    return (lf_rows, hf_training_rows, hf_validation_rows)
-def split_hf_training_validation(events: pd.DataFrame, *, validation_fraction: float, random_seed: int) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Keep LF events for training and split HF events into train/validation pools (DataFrame copies).
-
-    Kept for notebooks; the preparation pipeline uses the index version above to avoid the copies.
-    """
-    lf_rows, hf_training_rows, hf_validation_rows = split_hf_training_validation_indices(events, validation_fraction=validation_fraction, random_seed=random_seed)
-    return (events.iloc[lf_rows].reset_index(drop=True), events.iloc[hf_training_rows].reset_index(drop=True), events.iloc[hf_validation_rows].reset_index(drop=True))
-def plan_pool_blocks(n_rows: int, *, block_size: int) -> tuple[list[tuple[int, int]], int]:
-    """Block boundaries (start, end) and leftover rows, using the same rule as split_pool_into_blocks."""
-    if block_size <= 0:
-        raise ValueError('block_size must be positive.')
-    num_blocks = int(n_rows) // int(block_size)
-    if num_blocks == 0:
-        return ([], int(n_rows))
-    base_size = int(n_rows) // num_blocks
-    remainder = int(n_rows) % num_blocks
-    plan: list[tuple[int, int]] = []
-    start = 0
-    for block_index in range(num_blocks):
-        end = start + base_size + (1 if block_index < remainder else 0)
-        plan.append((start, end))
-        start = end
-    return (plan, int(n_rows) - start)
-def iter_pool_blocks(table: pd.DataFrame, rows: np.ndarray, plan: Sequence[tuple[int, int]]) -> Iterator[pd.DataFrame]:
-    """Yield one block at a time, gathered from the shared table by row position."""
-    for start, end in plan:
-        yield table.iloc[rows[start:end]].reset_index(drop=True)
 def write_h5_class_block(
     *, output_path: Path, theta: np.ndarray, phi: np.ndarray, energy_bin: np.ndarray,
     theta_headers: Sequence[str], phi_headers: Sequence[str], meta: dict[str, np.ndarray],
@@ -698,22 +540,17 @@ def write_h5_all_class_blocks(
             }
         )
     return pd.DataFrame.from_records(records)
-def prepare_energy_cnp_data(config: PreparationConfig | str | Path, *, manifest_name: str | None=None, verbose: bool = False) -> PreparationResult:
-    """Run raw-data conversion, splitting, and HDF5 preparation."""
-    if isinstance(config, (str, Path)):
-        config = build_config(config)
-    config.validate()
-    manifest_name = config.manifest_name if manifest_name is None else str(manifest_name)
-    validation_fraction = config.split.validation_fraction
-    total_start = time.perf_counter()
-    input_dir = config.file_load.input_dir
-    output_dir = config.output.output_dir
-    output_format = config.output.output_format
-    if output_dir.exists():
-        stage_start = log_stage(f'Clearing existing dataset directory: {output_dir}')
-        shutil.rmtree(output_dir)
-        finish_stage(stage_start, 'Removed previous energy dataset')
-    output_dir.mkdir(parents=True, exist_ok=True)
+@dataclass
+class LabeledEvents:
+    """Every manifest file loaded, reduced to one row per event with an inner-volume hit, and concatenated."""
+    events: pd.DataFrame
+    bin_table_by_theta: pd.DataFrame
+    hit_count_summary: pd.DataFrame
+    files_loaded: list[Path]
+    total_rows_loaded: int
+def label_manifest_events(input_dir: Path, base_energy: EnergyConfig, *, max_rows_per_file: int | None=None, manifest_name: str=MANIFEST_NAME) -> LabeledEvents:
+    """Load each file in the manifest and assign its energy-bin labels. Used for both training and holdout data."""
+    input_dir = Path(input_dir)
     stage_start = log_stage('Loading file manifest')
     input_manifest = load_file_manifest(input_dir, manifest_name=manifest_name)
     finish_stage(stage_start, f'Loaded {len(input_manifest)} manifest rows from {input_dir / manifest_name}')
@@ -734,8 +571,8 @@ def prepare_energy_cnp_data(config: PreparationConfig | str | Path, *, manifest_
         print(f'fidelity={fidelity}')
         print('=' * 80)
         stage_start = log_stage(f'Loading {data_path.name}')
-        events = load_event_file(data_path, max_rows=config.file_load.max_rows_per_file, extra_columns=SIM_INPUT_COLUMNS)
-        energy_cfg = build_energy_config_for_manifest_row(row, config.energy)
+        events = load_event_file(data_path, max_rows=max_rows_per_file, extra_columns=SIM_INPUT_COLUMNS)
+        energy_cfg = build_energy_config_for_manifest_row(row, base_energy)
         validate_energy_binning(events, energy_cfg=energy_cfg, source_name=data_path.name)
         finish_stage(stage_start, f'Loaded {len(events):,} rows')
         files_loaded.append(data_path)
@@ -814,6 +651,31 @@ def prepare_energy_cnp_data(config: PreparationConfig | str | Path, *, manifest_
     all_events[EVENT_ID_COLUMN] = all_events['mixed_event_index']
     all_events['fidelity'] = _validate_fidelity_series(all_events['fidelity'], context='Combined prepared events')
     finish_stage(stage_start, f'Combined event table has {len(all_events):,} rows')
+    return LabeledEvents(
+        events=all_events,
+        bin_table_by_theta=pd.concat(bin_table_parts, ignore_index=True, sort=False) if bin_table_parts else pd.DataFrame(),
+        hit_count_summary=pd.DataFrame.from_records(hit_summary_records),
+        files_loaded=files_loaded,
+        total_rows_loaded=total_rows_loaded,
+    )
+def _reset_dir(path: Path, label: str) -> None:
+    if path.exists():
+        stage_start = log_stage(f'Clearing existing {label} directory: {path}')
+        shutil.rmtree(path)
+        finish_stage(stage_start, f'Removed previous {label}')
+    path.mkdir(parents=True, exist_ok=True)
+def prepare_energy_cnp_data(config: PreparationConfig, *, verbose: bool = False) -> PreparationResult:
+    """Run raw-data conversion, splitting, and HDF5 preparation."""
+    config.validate()
+    validation_fraction = config.split.validation_fraction
+    total_start = time.perf_counter()
+    output_dir = config.output.output_dir
+    output_format = config.output.output_format
+    _reset_dir(output_dir, 'energy dataset')
+    labeled = label_manifest_events(config.file_load.input_dir, config.energy, max_rows_per_file=config.file_load.max_rows_per_file)
+    all_events = labeled.events
+    files_loaded = labeled.files_loaded
+    total_rows_loaded = labeled.total_rows_loaded
     stage_start = log_stage('Splitting only high-fidelity events for validation')
     lf_training_rows, hf_training_rows, hf_validation_rows = split_hf_training_validation_indices(all_events, validation_fraction=validation_fraction, random_seed=config.split.random_seed)
     finish_stage(stage_start, 'HF split complete')
@@ -828,6 +690,11 @@ def prepare_energy_cnp_data(config: PreparationConfig | str | Path, *, manifest_
     for label, pool_rows, pool_output_dir, split_name, file_prefix, block_size in pool_specs:
         stage_start = log_stage(f'Writing {label} event-class H5 blocks')
         plan, leftover_rows = plan_pool_blocks(len(pool_rows), block_size=block_size)
+        if len(pool_rows) and not plan:
+            raise ValueError(
+                f"{label} has {len(pool_rows):,} rows, fewer than one block of {block_size:,}; every row would be dropped. "
+                f"Lower the block sizes under [blocks] in configs/{TARGET}/target.toml."
+            )
         block_manifest = write_h5_all_class_blocks(
             blocks=iter_pool_blocks(all_events, pool_rows, plan),
             output_dir=pool_output_dir,
@@ -850,9 +717,9 @@ def prepare_energy_cnp_data(config: PreparationConfig | str | Path, *, manifest_
         save_dataframe(all_events.iloc[hf_validation_rows].reset_index(drop=True), output_dir / 'hf_validation_pool', output_format)
     else:
         print(f"Verbose set to false, skipping saving of prepared events and pools")
-    bin_table_by_theta = pd.concat(bin_table_parts, ignore_index=True, sort=False) if bin_table_parts else pd.DataFrame()
+    bin_table_by_theta = labeled.bin_table_by_theta
     energy_bin_table_path = save_dataframe(bin_table_by_theta, output_dir / 'energy_bin_table_by_theta', output_format)
-    hit_count_summary = pd.DataFrame.from_records(hit_summary_records)
+    hit_count_summary = labeled.hit_count_summary
     hit_count_summary_path = save_dataframe(hit_count_summary, output_dir / 'hit_count_summary', output_format)
     manifest_df = pd.concat(manifest_parts, ignore_index=True, sort=False) if manifest_parts else pd.DataFrame()
     manifest_path = save_dataframe(manifest_df, output_dir / 'event_class_manifest', output_format)
@@ -884,6 +751,31 @@ def prepare_energy_cnp_data(config: PreparationConfig | str | Path, *, manifest_
         hit_count_summary_path=Path(hit_count_summary_path),
         manifest_path=Path(manifest_path),
     )
+def prepare_energy_holdout_blocks(input_dir: Path, output_dir: Path, base_energy: EnergyConfig, *, block_size: int, output_format: str='csv') -> Path:
+    """Label the holdout geometries exactly like training data and write them as HDF5 blocks (nothing dropped)."""
+    output_dir = Path(output_dir)
+    _reset_dir(output_dir, 'energy holdout blocks')
+    labeled = label_manifest_events(input_dir, base_energy)
+    events = labeled.events
+    stage_start = log_stage('Writing holdout event-class H5 blocks')
+    n_blocks = 0
+    for fidelity in sorted(events['fidelity'].unique()):
+        rows = np.flatnonzero(events['fidelity'].to_numpy() == fidelity)
+        prefix = 'hf' if int(fidelity) == 1 else 'lf'
+        block_manifest = write_h5_all_class_blocks(
+            blocks=iter_pool_blocks(events, rows, plan_all_rows(len(rows), block_size=block_size)),
+            output_dir=output_dir / prefix,
+            split_name='holdout',
+            file_prefix=f'holdout_{prefix}',
+            theta_headers=THETA_HEADERS,
+            phi_headers=base_energy.phi_headers,
+            n_energy_bins=base_energy.n_energy_bins,
+        )
+        n_blocks += len(block_manifest)
+    save_dataframe(labeled.bin_table_by_theta, output_dir / 'energy_bin_table_by_theta', output_format)
+    save_dataframe(labeled.hit_count_summary, output_dir / 'hit_count_summary', output_format)
+    finish_stage(stage_start, f'{n_blocks} holdout blocks written from {len(labeled.files_loaded)} files')
+    return output_dir
 
 # -----------------------------------------------------------------------------
 # CNP
@@ -895,45 +787,12 @@ class EnergyPredictionResults:
     n_events: int
     n_groups: int
 def compute_energy_class_weights(pool: 'EnergyH5EventPool', *, beta: float=0.5, max_weight: float | None=20.0):
-    """Compute optional inverse-frequency weights for energy classes."""
-    import torch
-    counts = np.zeros(pool.n_classes, dtype=np.float64)
-    for file_path in pool.files:
-        with h5py.File(file_path, 'r') as f:
-            target = np.asarray(f[TARGET_COLUMN], dtype=np.int64).reshape(-1)
-        counts += np.bincount(target, minlength=pool.n_classes)
-    safe_counts = np.maximum(counts, 1.0)
-    weights = safe_counts ** (-float(beta))
-    present = counts > 0
-    if np.any(present):
-        weights[present] /= weights[present].mean()
-    weights[~present] = 0.0
-    if max_weight is not None:
-        weights = np.clip(weights, 0.0, float(max_weight))
-    return torch.tensor(weights, dtype=torch.float32)
-def energy_classification_loss(logits, target, *, sigma: float=1.25, hard_fraction: float=0.5, class_weights=None):
-    """Ordered categorical loss over physical deposited-energy bins."""
-    import torch
-    import torch.nn.functional as F
-    if sigma <= 0:
-        raise ValueError('sigma must be greater than zero')
-    if not 0.0 <= hard_fraction <= 1.0:
-        raise ValueError('hard_fraction must be between 0 and 1')
-    target = target.long().reshape(-1)
-    n_classes = logits.shape[-1]
-    indices = torch.arange(n_classes, device=logits.device, dtype=logits.dtype)
-    distances = indices.unsqueeze(0) - target.to(logits.dtype).unsqueeze(1)
-    gaussian_target = torch.exp(-0.5 * torch.square(distances / sigma))
-    gaussian_target = gaussian_target / gaussian_target.sum(dim=-1, keepdim=True).clamp_min(1e-12)
-    hard_target = F.one_hot(target, num_classes=n_classes).to(dtype=logits.dtype)
-    soft_target = hard_fraction * hard_target + (1.0 - hard_fraction) * gaussian_target
-    log_probabilities = F.log_softmax(logits, dim=-1)
-    per_event_loss = -torch.sum(soft_target * log_probabilities, dim=-1)
-    if class_weights is not None:
-        weights = class_weights.to(device=logits.device, dtype=logits.dtype)
-        sample_weights = weights[target]
-        return torch.sum(sample_weights * per_event_loss) / sample_weights.sum().clamp_min(1e-12)
-    return per_event_loss.mean()
+    """Optional inverse-frequency energy-bin weights ([loss] use_class_weights in target.toml)."""
+    return inverse_frequency_class_weights(
+        pool.files, target_column=TARGET_COLUMN, n_classes=pool.n_classes, beta=beta, max_weight=max_weight,
+    )
+# Energy bins are ordered, so neighbouring-bin mistakes are penalised less (see losses.py)
+energy_classification_loss = ordinal_classification_loss
 Batch = tuple[np.ndarray, np.ndarray]
 BatchProvider = Callable[[int], Batch]
 EpochProvider = Callable[[int], Iterable[Batch]]
@@ -1007,13 +866,7 @@ class EnergyH5EventPool:
             if len(fidelity) != len(target):
                 raise ValueError(f'{file_path.name}: fidelity has {len(fidelity)} values for {len(target)} events')
             meta['fidelity'] = _validate_fidelity_series(fidelity, context=f'{file_path.name} meta/fidelity').to_numpy(dtype=np.int32)
-            # x = np.concatenate([theta, phi], axis=1).astype(np.float32)
-            n_pos = len(POSITION_HEADERS)
-            if self.phi_headers[:n_pos] != POSITION_HEADERS:
-                raise ValueError(f'phi_headers must start with {POSITION_HEADERS}, got {self.phi_headers}')
-            x = cnp.build_cnp_features(theta, phi[:, :n_pos], r_ref=2200.0, z_ref=2200.0)
-            if phi.shape[1] > n_pos:
-                x = np.concatenate([x, scale_extra_inputs(phi[:, n_pos:], self.phi_headers[n_pos:])], axis=1).astype(np.float32)
+            x = build_cnp_inputs(theta, phi, self.phi_headers)
         result = (x, target, meta)
         if self.cache_files:
             self._cache[file_path] = result
@@ -1287,163 +1140,104 @@ def build_energy_mfgp_validation_data(cnp_prediction_path: str | Path, *, iterat
     return EnergyMFGPValidationData(x=validation[THETA_HEADERS].to_numpy(dtype=float), y_true=validation['y_true'].to_numpy(dtype=float), frame=validation, input_names=list(THETA_HEADERS))
 
 # -----------------------------------------------------------------------------
-# Runners
+# Runners (explicit paths and loaded config dicts)
 
-def run_energy_cnp_training(energy_config_path: str | Path, cnp_config_path: str | Path) -> cnp.TrainResult:
+def _class_names(bin_cfg: EnergyConfig) -> list[str]:
+    edges = bin_cfg.bin_edges
+    return [f'energy_{edges[i]:.6g}_{edges[i + 1]:.6g}_{bin_cfg.energy_unit}' for i in range(bin_cfg.n_energy_bins)]
+def train_energy_cnp(target_raw: dict, cnp_raw: dict, *, prepared_dir: Path, out_dir: Path) -> cnp.TrainResult:
     """Train the generic categorical CNP using energy-specific providers."""
-    energy_raw = load_config(energy_config_path)
-    cnp_raw = load_config(cnp_config_path)
-    energy_cfg = energy_raw.get('energy', {})
-    provider_cfg = energy_raw.get('provider', {})
-    loss_cfg = energy_raw.get('loss', {})
-    run_cfg = cnp_raw.get('run', {})
-    training_cfg = cnp_raw.get('training', {})
-    context_cfg = cnp_raw.get('context', {})
-    model_cfg = cnp_raw.get('model', {})
-    optimizer_cfg = cnp_raw.get('optimizer', {})
-    prepared_dir = Path(energy_raw['data']['output_dir'])
-    n_bins = int(energy_cfg.get('n_energy_bins', 100))
-    bins_for_names = EnergyConfig(
-        inner_fraction=float(energy_cfg.get('inner_fraction', 0.1)),
-        n_energy_bins=n_bins,
-        energy_min=float(energy_cfg.get('energy_min', 0.0)),
-        energy_max=float(energy_cfg.get('energy_max', 2.5)),
-        energy_column=str(energy_cfg.get('energy_column', 'ETPC')),
-        energy_unit=str(energy_cfg.get('energy_unit', 'MeV')),
-        target_energy=float(energy_cfg.get('target_energy', 2.4)),
-        target_half_width=float(energy_cfg.get('target_half_width', 0.1)),
-    )
-    bins_for_names.validate()
+    bin_cfg = energy_config_from_raw(target_raw)
+    provider_cfg = target_raw.get('provider', {})
+    loss_cfg = target_raw.get('loss', {})
+    kwargs = cnp_training_kwargs(cnp_raw)
     providers = build_energy_cnp_providers(
         prepared_dir=prepared_dir,
-        n_energy_bins=n_bins,
-        phi_headers=bins_for_names.phi_headers,
+        n_energy_bins=bin_cfg.n_energy_bins,
+        phi_headers=bin_cfg.phi_headers,
         files_per_batch_train=int(provider_cfg.get('files_per_batch_train', 32)),
-        files_per_batch_validation=(
-            None
-            if provider_cfg.get('files_per_batch_validation') is None
-            else int(provider_cfg['files_per_batch_validation'])
-        ),
-        seed=int(run_cfg.get('seed', 42)),
+        files_per_batch_validation=None if provider_cfg.get('files_per_batch_validation') is None else int(provider_cfg['files_per_batch_validation']),
+        seed=kwargs['seed'],
         cache_training_files=bool(provider_cfg.get('cache_training_files', True)),
     )
     class_weights = None
     if bool(loss_cfg.get('use_class_weights', False)):
         class_weights = compute_energy_class_weights(providers.training_pool, beta=float(loss_cfg.get('class_weight_beta', 0.5)), max_weight=loss_cfg.get('class_weight_max', 20.0))
     loss_fn = partial(energy_classification_loss, sigma=float(loss_cfg.get('sigma', 1.25)), hard_fraction=float(loss_cfg.get('hard_fraction', 0.5)), class_weights=class_weights)
-    device = run_cfg.get('device', 'auto')
-    if device == 'auto':
-        device = None
-    edges = bins_for_names.bin_edges
-    n_classes = bins_for_names.n_classes
-    class_names = [f'energy_{edges[i]:.6g}_{edges[i + 1]:.6g}_{bins_for_names.energy_unit}' for i in range(n_bins)]
     return cnp.train_cnp(
         train_batch_fn=providers.train_batch_fn,
         validation_batch_fn=providers.validation_batch_fn,
-        epoch_batches_fn=providers.epoch_batches_fn if bool(training_cfg.get('use_full_epochs', False)) else None,
+        epoch_batches_fn=providers.epoch_batches_fn if uses_full_epochs(cnp_raw) else None,
         inference_context_fn=providers.inference_context_fn,
         loss_fn=loss_fn,
-        n_classes=n_classes,
-        out_dir=Path(run_cfg.get('output_dir', 'cnp_outputs')),
-        version=str(run_cfg.get('version', 'default')),
-        epochs=int(training_cfg.get('epochs', 15)),
-        steps_per_epoch=int(training_cfg.get('steps_per_epoch', 5000)),
-        batch_size=int(training_cfg.get('batch_size', 12000)),
-        validation_batch_size=(
-            None
-            if training_cfg.get('validation_batch_size') is None
-            else int(training_cfg['validation_batch_size'])
-        ),
-        context_ratio=float(context_cfg.get('ratio', 1.0 / 3.0)),
-        context_mode=str(context_cfg.get('mode', 'random')),
-        inference_context_size=int(context_cfg.get('inference_size', 4096)),
-        learning_rate=float(optimizer_cfg.get('learning_rate', 0.0001)),
-        weight_decay=float(optimizer_cfg.get('weight_decay', 0.0)),
-        repr_dim=int(model_cfg.get('representation_dim', 32)),
-        hidden=int(model_cfg.get('hidden_dim', 128)),
-        dropout=float(model_cfg.get('dropout', 0.1)),
-        monitor_every=int(training_cfg.get('monitor_every', 1000)),
-        seed=int(run_cfg.get('seed', 42)),
-        device=device,
-        input_names=[*THETA_HEADERS, *bins_for_names.phi_headers],
-        class_names=class_names,
-        warmup_steps=int(training_cfg.get('warmup_steps', 0)),
-        warmup_pool_size=int(training_cfg.get('warmup_pool_size', 8)),
+        n_classes=bin_cfg.n_classes,
+        out_dir=Path(out_dir),
+        version=TARGET,
+        input_names=[*THETA_HEADERS, *bin_cfg.phi_headers],
+        class_names=_class_names(bin_cfg),
         checkpoint_metadata={
             'distribution': 'fiducial_energy',
-            'n_energy_bins': n_bins,
-            'n_classes': n_classes,
-            'energy_min': float(bins_for_names.energy_min),
-            'energy_max': float(bins_for_names.energy_max),
-            'inner_fraction': float(bins_for_names.inner_fraction),
-            'energy_column': bins_for_names.energy_column,
-            'energy_unit': bins_for_names.energy_unit,
-            'target_energy': float(bins_for_names.target_energy),
-            'target_half_width': float(bins_for_names.target_half_width),
-            'phi_headers': list(bins_for_names.phi_headers),
+            'n_energy_bins': bin_cfg.n_energy_bins,
+            'n_classes': bin_cfg.n_classes,
+            'energy_min': float(bin_cfg.energy_min),
+            'energy_max': float(bin_cfg.energy_max),
+            'inner_fraction': float(bin_cfg.inner_fraction),
+            'energy_column': bin_cfg.energy_column,
+            'energy_unit': bin_cfg.energy_unit,
+            'target_energy': float(bin_cfg.target_energy),
+            'target_half_width': float(bin_cfg.target_half_width),
+            'phi_headers': list(bin_cfg.phi_headers),
             'e0_ref': float(E0_REF),
         },
+        **kwargs,
     )
-def run_energy_cnp_prediction(
-    energy_config_path: str | Path, cnp_config_path: str | Path, *, split: str='validation',
-    model_path: str | Path | None=None, output_path: str | Path | None=None, iteration: int=0,
-) -> EnergyPredictionResults:
-    """Predict and aggregate the inner-detector energy distribution for one split."""
-    energy_raw = load_config(energy_config_path)
-    cnp_raw = load_config(cnp_config_path)
-    energy_section = energy_raw.get('energy', {})
-    run_cfg = cnp_raw.get('run', {})
-    prediction_cfg = cnp_raw.get('prediction', {})
-    n_bins = int(energy_section.get('n_energy_bins', 100))
-    bin_cfg = EnergyConfig(
-        inner_fraction=float(energy_section.get('inner_fraction', 0.1)),
-        n_energy_bins=n_bins,
-        energy_min=float(energy_section.get('energy_min', 0.0)),
-        energy_max=float(energy_section.get('energy_max', 2.5)),
-        energy_column=str(energy_section.get('energy_column', 'ETPC')),
-        energy_unit=str(energy_section.get('energy_unit', 'MeV')),
-        target_energy=float(energy_section.get('target_energy', 2.4)),
-        target_half_width=float(energy_section.get('target_half_width', 0.1)),
-    )
-    bin_cfg.validate()
+def check_checkpoint_inputs(model_path: str | Path, bin_cfg: EnergyConfig) -> dict:
+    """Fail early if a CNP checkpoint was trained with different inputs or energy bins than the config."""
+    import torch
+    ckpt = torch.load(Path(model_path), map_location='cpu')
+    metadata = ckpt.get('metadata', {}) or {}
+    problems: list[str] = []
+    expected_names = [*THETA_HEADERS, *bin_cfg.phi_headers]
+    names = ckpt.get('input_names')
+    if names is not None and list(names) != expected_names:
+        problems.append(f'input_names: checkpoint has {list(names)}, data has {expected_names}')
+    if int(ckpt.get('n_classes', bin_cfg.n_classes)) != bin_cfg.n_classes:
+        problems.append(f"n_classes: checkpoint has {ckpt.get('n_classes')}, config has {bin_cfg.n_classes}")
+    if metadata.get('distribution', 'fiducial_energy') != 'fiducial_energy':
+        problems.append(f"distribution: checkpoint is {metadata.get('distribution')!r}, expected 'fiducial_energy'")
+    for key in ('energy_min', 'energy_max', 'inner_fraction'):
+        if key in metadata and not np.isclose(float(metadata[key]), float(getattr(bin_cfg, key))):
+            problems.append(f'{key}: checkpoint has {metadata[key]}, config has {getattr(bin_cfg, key)}')
+    if 'e0_ref' in metadata and not np.isclose(float(metadata['e0_ref']), float(E0_REF)):
+        problems.append(f"e0_ref: checkpoint has {metadata['e0_ref']}, code has {E0_REF}")
+    if problems:
+        raise ValueError(f'CNP checkpoint {Path(model_path).name} does not match the energy config:\n  ' + '\n  '.join(problems) + '\nRetrain the CNP on the current blocks (or point to a matching checkpoint).')
+    return metadata
+def predict_energy_pool(pool_dir: Path, *, target_raw: dict, cnp_raw: dict, model_path: Path, output_path: Path, label: str | None=None, iteration: int=0) -> EnergyPredictionResults:
+    """Run the CNP over every block in pool_dir and write the event-weighted inner-energy spectrum per geometry."""
+    bin_cfg = energy_config_from_raw(target_raw)
+    n_bins = bin_cfg.n_energy_bins
     n_classes = bin_cfg.n_classes
     roi_energy_min, roi_energy_max = bin_cfg.roi_bounds
     bin_table = build_energy_bin_table(bin_cfg).set_index('energy_bin')
-    prepared_dir = Path(energy_raw['data']['output_dir'])
-    split = split.lower()
-    if split == 'training':
-        pool_dir = prepared_dir / 'training'
-    elif split == 'validation':
-        pool_dir = prepared_dir / 'validation'
-    else:
-        raise ValueError("split must be either 'training' or 'validation'")
-    pool = EnergyH5EventPool(pool_dir, theta_headers=THETA_HEADERS, phi_headers=bin_cfg.phi_headers, n_energy_bins=n_bins, seed=int(run_cfg.get('seed', 42)), cache_files=False)
-    cnp_output_dir = Path(run_cfg.get('output_dir', 'cnp_outputs'))
-    cnp_output_dir.mkdir(parents=True, exist_ok=True)
-    version = str(run_cfg.get('version', 'default'))
-    if model_path is None:
-        model_path = cnp_output_dir / f'cnp_{version}_model.pth'
-    if output_path is None:
-        output_path = cnp_output_dir / (f'cnp_{version}_output.csv' if split == 'training' else f'cnp_{version}_output_validation.csv')
+    settings = cnp_prediction_settings(cnp_raw)
+    label = label or Path(pool_dir).name
+    pool = EnergyH5EventPool(pool_dir, theta_headers=THETA_HEADERS, phi_headers=bin_cfg.phi_headers, n_energy_bins=n_bins, seed=settings.seed, cache_files=False)
     model_path = Path(model_path)
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     if not model_path.exists():
         raise FileNotFoundError(f'CNP model does not exist: {model_path}')
-    device = run_cfg.get('device', 'auto')
-    if device == 'auto':
-        device = None
-    mc_samples = int(prediction_cfg.get('mc_samples', 30))
-    chunk_size = int(prediction_cfg.get('chunk_size', 20000))
+    check_checkpoint_inputs(model_path, bin_cfg)
     accumulators: dict[tuple, dict[str, object]] = {}
     total_events = 0
-    pbar = tqdm(pool.iter_file_data(), total=len(pool.files), desc=f'Predicting {split}', unit='file')
+    pbar = tqdm(pool.iter_file_data(), total=len(pool.files), desc=f'Predicting {label}', unit='file')
     for file_path, x, true_bin, meta in pbar:
         n_events = len(true_bin)
         if n_events == 0:
             continue
         pbar.set_postfix(file=file_path.name, events=f'{n_events:,}')
-        prediction = cnp.predict_distribution(model_path=model_path, x=x, mc_samples=mc_samples, chunk_size=chunk_size, device=device)
+        prediction = cnp.predict_distribution(model_path=model_path, x=x, mc_samples=settings.mc_samples, chunk_size=settings.chunk_size, device=settings.device)
         probabilities = np.asarray(prediction.probabilities, dtype=np.float64)
         uncertainties = np.asarray(prediction.uncertainty, dtype=np.float64)
         true_bin = np.asarray(true_bin, dtype=np.int64).reshape(-1)
@@ -1528,29 +1322,24 @@ def run_energy_cnp_prediction(
                 }
             )
     if not rows:
-        raise RuntimeError(f'CNP prediction produced no energy rows for split {split!r}')
+        raise RuntimeError(f'CNP prediction produced no energy rows for {label!r}')
     prediction_df = pd.DataFrame(rows).sort_values(['split_name', 'fidelity', 'detector_R', 'detector_Z', 'energy_bin']).reset_index(drop=True)
     prediction_df.to_csv(output_path, index=False)
     print()
-    print(f'Prediction split:  {split}')
+    print(f'Prediction set:    {label}')
     print(f'Predicted inner events: {total_events:,}')
     print(f'Prediction groups:  {len(accumulators):,}')
     print(f'Saved predictions: {output_path}')
     return EnergyPredictionResults(prediction_path=output_path, n_events=total_events, n_groups=len(accumulators))
-def run_energy_mfgp_training(cnp_prediction_path: str | Path, mfgp_config_path: str | Path, *, iteration: int=0) -> mfgp.MFGPTrainResult:
-    """Train the generic MF-GP on the ROI efficiency stored by the energy pipeline."""
+def train_energy_mfgp(cnp_prediction_path: Path, mfgp_raw: dict, *, out_dir: Path, iteration: int=0) -> mfgp.MFGPTrainResult:
+    """Train the generic MF-GP on ROI efficiency (LF = CNP, HF = raw truth)."""
     training_data = build_energy_mfgp_training_data(cnp_prediction_path, iteration=iteration)
-    return mfgp.run_mfgp_training(mfgp_config_path, training_data)
-def run_energy_mfgp_prediction(
-    cnp_prediction_path: str | Path, mfgp_config_path: str | Path, *, model_path: str | Path,
-    iteration: int=0, output_path: str | Path | None=None, metrics_path: str | Path | None=None,
-    normalize_distribution: bool=True,
-) -> mfgp.MFGPPredictionResults:
-    """Evaluate held-out ROI efficiency; ``normalize_distribution`` is compatibility-only."""
-    _ = normalize_distribution
+    return mfgp.run_mfgp_training(mfgp_raw, training_data, output_dir=out_dir, version=TARGET)
+def predict_energy_mfgp(cnp_prediction_path: Path, mfgp_raw: dict, *, model_path: Path, output_path: Path | None=None, metrics_path: Path | None=None, iteration: int=0) -> mfgp.MFGPPredictionResults:
+    """Evaluate a trained MF-GP against the HF ROI efficiency in a CNP prediction file."""
     validation_data = build_energy_mfgp_validation_data(cnp_prediction_path, iteration=iteration)
     result = mfgp.run_mfgp_prediction(
-        mfgp_config_path,
+        mfgp_raw,
         model_path=model_path,
         x=validation_data.x,
         y_true=validation_data.y_true,
@@ -1562,6 +1351,64 @@ def run_energy_mfgp_prediction(
     if result.output_path is not None:
         result.frame.to_csv(result.output_path, index=False)
     return result
+
+# -----------------------------------------------------------------------------
+# Stages: what the notebooks call. Each reads configs/energy/*.toml and writes under outputs/<run>/energy/.
+
+def paths(run: Run) -> TargetPaths:
+    return run.target(TARGET)
+def _configs(run: Run) -> tuple[dict, dict, dict]:
+    return (run.config(f'{TARGET}/target.toml'), run.config(f'{TARGET}/cnp.toml'), run.config(f'{TARGET}/mfgp.toml'))
+def prepare(run: Run, *, verbose: bool=False) -> PreparationResult:
+    """Simulation CSVs in outputs/<run>/sim/train -> labelled LF/HF training and HF validation HDF5 blocks."""
+    target_raw, _, _ = _configs(run)
+    config = build_config(target_raw, input_dir=run.train_data, output_dir=paths(run).prepared)
+    return prepare_energy_cnp_data(config, verbose=verbose)
+def train_cnp(run: Run) -> cnp.TrainResult:
+    target_raw, cnp_raw, _ = _configs(run)
+    p = paths(run)
+    return train_energy_cnp(target_raw, cnp_raw, prepared_dir=p.prepared, out_dir=p.cnp)
+def predict_cnp(run: Run, split: str='validation') -> EnergyPredictionResults:
+    """CNP inner-energy spectrum per geometry for the 'training' or 'validation' blocks."""
+    if split not in ('training', 'validation'):
+        raise ValueError("split must be either 'training' or 'validation'")
+    target_raw, cnp_raw, _ = _configs(run)
+    p = paths(run)
+    return predict_energy_pool(p.prepared / split, target_raw=target_raw, cnp_raw=cnp_raw, model_path=p.cnp_model, output_path=p.cnp_predictions(split), label=split)
+def train_mfgp(run: Run) -> mfgp.MFGPTrainResult:
+    """Fit the MF-GP on the training-split CNP output (run predict_cnp(run, 'training') first)."""
+    _, _, mfgp_raw = _configs(run)
+    p = paths(run)
+    return train_energy_mfgp(p.cnp_predictions('training'), mfgp_raw, out_dir=p.mfgp)
+def validate_mfgp(run: Run) -> mfgp.MFGPPredictionResults:
+    """MF-GP vs HF truth on the held-out HF validation events (run predict_cnp(run, 'validation') first)."""
+    _, _, mfgp_raw = _configs(run)
+    p = paths(run)
+    return predict_energy_mfgp(p.cnp_predictions('validation'), mfgp_raw, model_path=p.mfgp_model, output_path=p.mfgp / f'mfgp_{TARGET}_validation_predictions.csv')
+def predict_holdout(run: Run) -> HoldoutResult:
+    """CNP + MF-GP on the holdout geometries (outputs/<run>/sim/holdout), compared with their HF truth.
+
+    The holdout files go through the same labelling and HDF5 path as training data, so the CNP sees
+    identical inputs. Outputs land in outputs/<run>/energy/holdout/.
+    """
+    target_raw, cnp_raw, mfgp_raw = _configs(run)
+    p = paths(run)
+    blocks = target_raw.get('blocks', {})
+    block_size = int(blocks.get('validation_block_size') or blocks.get('hf_block_size', 100000))
+    output_format = str(target_raw.get('data', {}).get('output_format', 'csv'))
+    blocks_dir = prepare_energy_holdout_blocks(run.holdout_data, p.holdout / 'blocks', energy_config_from_raw(target_raw), block_size=block_size, output_format=output_format)
+    cnp_result = predict_energy_pool(blocks_dir, target_raw=target_raw, cnp_raw=cnp_raw, model_path=p.cnp_model, output_path=p.cnp_predictions('holdout'), label='holdout')
+    mfgp_result = predict_energy_mfgp(cnp_result.prediction_path, mfgp_raw, model_path=p.mfgp_model, output_path=p.holdout / f'mfgp_{TARGET}_holdout_predictions.csv')
+    if mfgp_result.metrics:
+        m = mfgp_result.metrics
+        print(f"[holdout] MF-GP RMSE={m['rmse']:.4g} | MAE={m['mae']:.4g} | R2={m['r2']:.4f} | 1σ coverage={m['coverage_1sigma']:.3f}")
+    return HoldoutResult(cnp_prediction_path=cnp_result.prediction_path, n_events=cnp_result.n_events, n_geometries=cnp_result.n_groups, mfgp=mfgp_result)
+def mfgp_grid(run: Run, *, n: int=120, pad: float=100.0) -> mfgp.MFGPPredictionResults:
+    """MF-GP mean/uncertainty on a (detector_R, detector_Z) grid reaching `pad` mm past the HF training points."""
+    _, _, mfgp_raw = _configs(run)
+    p = paths(run)
+    hf = pd.read_csv(p.mfgp / f'mfgp_{TARGET}_training_predictions.csv')
+    return predict_mfgp_grid(p.mfgp_model, mfgp_raw, r_max=float(hf['detector_R'].max()) + pad, z_max=float(hf['detector_Z'].max()) + pad, n=n, output_path=p.mfgp / f'mfgp_{TARGET}_grid_predictions.csv')
 
 # -----------------------------------------------------------------------------
 # Analysis helpers

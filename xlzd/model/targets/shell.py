@@ -1,10 +1,16 @@
-"""Shell-position data preparation and CNP/MF-GP notebook runners."""
+"""Shell target: label each interaction by which nested cylindrical shell it lands in.
+
+CNP:   (geometry, source position, direction, E0) -> P(shell)          100 ordered classes
+MF-GP: geometry -> P(interaction inside shells 1..n_shell)            one scalar per geometry
+
+Stages (each takes a Run and reads configs/shell/*.toml):
+    prepare(run) -> train_cnp(run) -> predict_cnp(run, split) -> train_mfgp(run) -> validate_mfgp(run)
+    predict_holdout(run)
+"""
 
 from __future__ import annotations
 
-import json
 import shutil
-import sys
 import time
 from dataclasses import dataclass
 from functools import partial
@@ -16,56 +22,51 @@ import numpy as np
 import pandas as pd
 from tqdm.auto import tqdm
 
-try:
-    import tomllib
-except ModuleNotFoundError:
-    import tomli as tomllib
+from xlzd.model import cnp, mfgp
+from xlzd.model.losses import inverse_frequency_class_weights, ordinal_classification_loss
+from xlzd.model.targets.common import (
+    DIRECTION_HEADERS,
+    E0_REF,
+    ENERGY_INPUT_HEADERS,
+    PHI_HEADERS,
+    POSITION_HEADERS,
+    RAW_DIRECTION_COLUMNS,
+    SIM_INPUT_COLUMNS,
+    THETA_HEADERS,
+    HFValidationSplitConfig,
+    HoldoutResult,
+    _as_h5_array,
+    _prediction_meta_array,
+    _validate_fidelity_series,
+    add_local_direction_features,
+    build_cnp_inputs,
+    get_manifest_file_path,
+    iter_pool_blocks,
+    load_file_manifest,
+    plan_all_rows,
+    plan_pool_blocks,
+    predict_mfgp_grid,
+    cnp_prediction_settings,
+    cnp_training_kwargs,
+    uses_full_epochs,
+    scale_extra_inputs,
+    split_hf_training_validation,
+    split_hf_training_validation_indices,
+)
+from xlzd.shared.config import EVENT_ID_COLUMN, FileLoadConfig, OutputConfig, SamplingConfig
+from xlzd.shared.coords import Z_FROM_CENTER_COLUMN, add_centered_z_coordinate
+from xlzd.shared.io import load_event_file, save_dataframe
+from xlzd.shared.paths import MANIFEST_NAME, Run, TargetPaths
+from xlzd.shared.timing import finish_stage, log_stage
 
-
-def find_repo_root(start: Path | None = None) -> Path:
-    start = (start or Path.cwd()).resolve()
-    for candidate in [start, *start.parents]:
-        if (candidate / "cnp.py").exists() and (candidate / "mfgp.py").exists():
-            return candidate
-    raise RuntimeError("Could not find the XLZD repo root from the current working directory.")
-
-REPO_ROOT = find_repo_root()
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-
-from common.config import DEFAULT_FILE_STEMS, EVENT_ID_COLUMN, FileLoadConfig, OutputConfig, SamplingConfig
-from common.dataset import split_pool_into_blocks
-from common.io_utils import load_event_file, save_dataframe
-from common.pipeline_utils import finish_stage, log_stage
-from common.theta import Z_FROM_CENTER_COLUMN, add_centered_z_coordinate
-import cnp
-import mfgp
-
+TARGET = "shell"
 TARGET_COLUMN = "target_shell"
-THETA_HEADERS = ["detector_R", "detector_Z"]
-POSITION_HEADERS = ["s_r", "s_z_from_center"]
-DIRECTION_HEADERS = ["dir_r", "dir_z"]
-ENERGY_INPUT_HEADERS = ["E0"]
-PHI_HEADERS = [*POSITION_HEADERS, *DIRECTION_HEADERS, *ENERGY_INPUT_HEADERS]
-RAW_DIRECTION_COLUMNS = ["dirX", "dirY", "dirZ"]
-SIM_INPUT_COLUMNS = [*RAW_DIRECTION_COLUMNS, "E0", "weight"]  # required in every simulation CSV
-E0_REF = 2.5  # MeV; scale applied to the E0 input so it is O(1)
-MANIFEST_NAME = "file_manifest.csv"
 
 
 # -----------------------------------------------------------------------------
 # Utilities
 # -----------------------------------------------------------------------------
 
-@dataclass
-class HFValidationSplitConfig:
-    """Config for holding out a fraction of HF events for validation"""
-    validation_fraction: float = 0.4
-    random_seed: int = 42
-
-    def validate(self) -> None:
-        if not 0.0 < self.validation_fraction < 1.0:
-            raise ValueError(f"Validation Fraction must be between 0 and 1, got {self.validation_fraction}")
 
 @dataclass
 class ShellConfig:
@@ -104,12 +105,9 @@ class PreparationConfig:
     sampling: SamplingConfig
     shell: ShellConfig
     output: OutputConfig
-    manifest_name: str = MANIFEST_NAME
 
     def validate(self) -> None:
         self.split.validate()
-        if not str(self.manifest_name).strip():
-            raise ValueError("manifest must be non-empty")
         for section in (self.file_load, self.sampling, self.shell, self.output):
             validate = getattr(section, "validate", None)
             if callable(validate):
@@ -132,60 +130,9 @@ class ShellEventBlock:
     event_index: np.ndarray
     valid_events: pd.DataFrame
 
-def _validate_fidelity_series(values: pd.Series, *, context: str) -> pd.Series:
-    """Return integer fidelity values and reject anything other than 0 or 1"""
-    numeric = pd.to_numeric(values, errors="coerce")
-    invalid_numeric = numeric.isna() | ~np.isfinite(numeric.to_numpy(dtype=float))
-    non_integer = numeric.notna() & ~np.isclose(
-        numeric.to_numpy(dtype=float),
-        np.rint(numeric.to_numpy(dtype=float)),
-    )
-    invalid_binary = numeric.notna() & ~numeric.isin({0, 1})
-    invalid = invalid_numeric | non_integer | invalid_binary
 
-    if invalid.any():
-        bad_rows = values.index[invalid].tolist()
-        bad_values = values.loc[invalid].tolist()
-        raise ValueError(
-            f"{context} contains invalid fidelity values at rows {bad_rows}: {bad_values}. "
-            "Fidelity must be exactly 0 (low fidelity) or 1 (high fidelity)."
-        )
 
-    return numeric.astype(np.int32)
 
-def _as_h5_array(value: object) -> np.ndarray:
-    arr = np.asarray(value)
-    if arr.dtype.kind in {"U", "O"}:
-        arr = arr.astype("S")
-    return arr
-
-def block_range(blocks: Sequence[pd.DataFrame]) -> tuple[int, int]:
-    if not blocks:
-        return 0, 0
-    sizes = [len(block) for block in blocks]
-    return int(min(sizes)), int(max(sizes))
-
-def _prediction_meta_array(meta: dict[str, np.ndarray], key: str, n_events: int, *, file_path: Path) -> np.ndarray:
-    if key not in meta:
-        raise ValueError(f"{file_path.name}: missing required metadata field {key!r}")
-
-    values = np.asarray(meta[key]).reshape(-1)
-    if len(values) == 1 and n_events != 1:
-        values = np.repeat(values[0], n_events)
-    if len(values) != n_events:
-        raise ValueError(f"{file_path.name}: metadata {key!r} has {len(values)} values for {n_events} events")
-
-    if values.dtype.kind == "S":
-        values = np.char.decode(values, "utf-8")
-    elif values.dtype.kind == "O":
-        values = np.asarray([
-            value.decode("utf-8")
-            if isinstance(value, (bytes, np.bytes_))
-            else value
-            for value in values
-        ])
-
-    return values
 
 def print_summary(
     *,
@@ -211,92 +158,21 @@ def print_summary(
         size_range = info["size_range"]
         print(f"{label}: blocks={info['block_count']}, block_size_range={size_range[0]}-{size_range[1]}, unused_leftover_rows={info['leftover_rows']}")
 
-def load_config(path: str | Path) -> dict:
-    """Loads either a JSON or a TOML config"""
-    path = Path(path)
-    if not path.exists():
-        raise FileNotFoundError(f"Config file does not exist at {path}")
 
-    suffix = path.suffix.lower()
-    if suffix == ".json":
-        with path.open("r", encoding="utf-8") as f:
-            return json.load(f)
-    elif suffix == ".toml":
-        with path.open("rb") as f:
-            return tomllib.load(f)
-    raise ValueError(f"Unsupported config format {suffix!r}. Expected json or toml")
 
-def load_file_manifest(input_dir: Path, manifest_name: str = MANIFEST_NAME) -> pd.DataFrame:
-    """
-    Loads data manifest of input files
 
-    Structure:
-        filename   Name of file, extension included
-        R          Maximum radius of the detector
-        Z          Maximum Z (half-height) of the detector
-        z_center   Z-value of the center of the detector (usually just equal to the half-height)
-        fidelity   0 for LF, 1 for HF
-    """
-    manifest_path = input_dir / manifest_name
-    if not manifest_path.exists():
-        raise FileNotFoundError(f"Missing manifest file {manifest_path}")
-    manifest = pd.read_csv(manifest_path,
-                           na_values=["", "None", "none", "NULL", "null", "NaN", "nan"],
-                           keep_default_na=True)
-
-    required = {"filename", "R", "Z", "z_center", "fidelity"}
-    missing = required - set(manifest.columns)
-    if missing:
-        raise ValueError(f"Manifest is missing required columns {sorted(missing)}")
-
-    manifest = manifest.copy()
-    manifest["filename"] = manifest["filename"].astype(str).str.strip()
-    for column in ("R", "Z", "z_center"):
-        manifest[column] = pd.to_numeric(manifest[column], errors="coerce")
-    manifest["fidelity"] = _validate_fidelity_series(
-        manifest["fidelity"],
-        context="file_manifest.csv",
-    )
-    if manifest[["R", "Z", "z_center"]].isna().any().any():
-        raise ValueError("Manifest contains missing/non-numeric R, Z, or z_center values")
-    if manifest["filename"].isna().any() or (manifest["filename"] == "").any():
-        raise ValueError("Manifest contains missing filename values.")
-    manifest["filename"] = manifest["filename"].astype(str)
-    manifest["R"] = manifest["R"].astype(float)
-    manifest["Z"] = manifest["Z"].astype(float)
-    manifest["z_center"] = manifest["z_center"].astype(float)
-    manifest["fidelity"] = manifest["fidelity"].astype(np.int32)
-
-    return manifest
-
-def get_manifest_file_path(input_dir: Path, file_name: str) -> Path:
-    path = input_dir / file_name
-    if not path.exists():
-        raise FileNotFoundError(f"Manifest entry points to missing file {path}")
-    if not path.is_file():
-        raise FileNotFoundError(f"Manifest entry is not a file {path}")
-
-    return path
-
-def build_config(config_path: str | Path) -> PreparationConfig:
-    config_path = Path(config_path)
-    raw = load_config(config_path)
+def build_config(raw: dict, *, input_dir: Path, output_dir: Path) -> PreparationConfig:
+    """Preparation settings from configs/shell/target.toml; input/output folders come from the run."""
     data = raw.get("data", {})
     split = raw.get("split", {})
     blocks = raw.get("blocks", {})
-    shell = raw.get("shell", {})
 
     if "validation_fraction" not in split:
         raise ValueError("Config must define validation_fraction under [split]")
-    if "input_dir" not in data:
-        raise ValueError("Config must define input_dir under [data]")
-    if "output_dir" not in data:
-        raise ValueError("Config must define output_dir under [data]")
 
     config = PreparationConfig(
         file_load=FileLoadConfig(
-            input_dir=Path(data["input_dir"]),
-            file_stems=data.get("file_stems", list(DEFAULT_FILE_STEMS)),
+            input_dir=Path(input_dir),
             max_rows_per_file=data.get("max_rows_per_file"),
         ),
         split=HFValidationSplitConfig(
@@ -309,23 +185,29 @@ def build_config(config_path: str | Path) -> PreparationConfig:
             validation_block_size=None if blocks.get("validation_block_size") is None else int(blocks["validation_block_size"]),
             progress=bool(blocks.get("progress", True)),
         ),
-        shell=ShellConfig(
-            R_max=None,
-            Z_max=None,
-            n_shells=int(shell.get("n_shells", 100)),
-            min_candidate_events=int(shell.get("min_candidate_events", 25)),
-            z_center=None,
-            scale_power=float(shell.get("scale_power", 1.0 / 3.0)),
-        ),
+        shell=shell_config_from_raw(raw),
         output=OutputConfig(
-            output_dir=Path(data["output_dir"]),
+            output_dir=Path(output_dir),
             output_format=str(data.get("output_format", "csv")),
         ),
-        manifest_name=str(data.get("manifest", MANIFEST_NAME)),
     )
 
     config.validate()
     return config
+
+def shell_config_from_raw(raw: dict) -> ShellConfig:
+    """Geometry-independent shell settings ([shell] in target.toml)."""
+    shell = raw.get("shell", {})
+    cfg = ShellConfig(
+        R_max=None,
+        Z_max=None,
+        n_shells=int(shell.get("n_shells", 100)),
+        min_candidate_events=int(shell.get("min_candidate_events", 25)),
+        z_center=None,
+        scale_power=float(shell.get("scale_power", 1.0 / 3.0)),
+    )
+    cfg.validate()
+    return cfg
 
 def build_shell_config_for_manifest_row(row: pd.Series, base_shell_cfg: ShellConfig) -> ShellConfig:
     return ShellConfig(
@@ -425,31 +307,7 @@ def positive_shells_for_block(block_df: pd.DataFrame, shell_table_df: pd.DataFra
 
     return positive_shell
 
-def add_local_direction_features(df: pd.DataFrame) -> pd.DataFrame:
-    """Rotate the lab-frame source direction into the detector's symmetry frame.
 
-    dir_r: component along the source's outward radial direction (negative = pointing inward).
-    dir_z: dirZ with its sign flipped for sources below z_center (negative = toward the midplane).
-    The tangential component is fixed by the unit norm up to sign, so it is not an input.
-    """
-    sx, sy = (df[c].to_numpy(dtype=float) for c in ("sx", "sy"))
-    dx, dy, dz = (df[c].to_numpy(dtype=float) for c in RAW_DIRECTION_COLUMNS)
-    s_r = np.hypot(sx, sy)
-    on_axis = s_r <= 1e-9
-    radial = np.where(on_axis, np.hypot(dx, dy), (dx * sx + dy * sy) / np.where(on_axis, 1.0, s_r))
-    side = np.where(df["s_z_signed"].to_numpy(dtype=float) < 0.0, -1.0, 1.0)
-    out = df.copy()
-    out["dir_r"] = radial
-    out["dir_z"] = dz * side
-    return out
-
-def scale_extra_inputs(values: np.ndarray, headers: Sequence[str]) -> np.ndarray:
-    """Scale non-position CNP inputs (direction cosines are already O(1); E0 is divided by E0_REF)."""
-    out = np.asarray(values, dtype=np.float32).copy()
-    for j, name in enumerate(headers):
-        if name == "E0":
-            out[:, j] /= np.float32(E0_REF)
-    return out
 
 def add_shell_input_features(
     df: pd.DataFrame,
@@ -594,89 +452,9 @@ def compact_shell_events(events: pd.DataFrame, *, source_categories: Sequence[st
         )
     return pd.DataFrame(data)
 
-def split_hf_training_validation_indices(
-    events: pd.DataFrame,
-    *,
-    validation_fraction: float,
-    random_seed: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Index version of the LF/HF split: returns row positions into ``events`` instead of copies.
 
-    Keeps every LF event for training and splits HF events with the same seeded
-    permutation as before, so each pool holds exactly the same rows in the same order.
-    Fidelity is read from the file manifest.
-    """
-    if "fidelity" not in events.columns:
-        raise ValueError("Events are missing the fidelity column")
-    fidelity = _validate_fidelity_series(events["fidelity"], context="Prepared events").to_numpy()
-    if not 0.0 < float(validation_fraction) < 1.0:
-        raise ValueError(f"Validation fraction must be between 0 and 1")
 
-    lf_rows = np.flatnonzero(fidelity == 0)
-    hf_rows = np.flatnonzero(fidelity == 1)
-    if hf_rows.size == 0:
-        raise ValueError("No HF events were found")
 
-    n_hf = int(hf_rows.size)
-    n_validation = int(round(n_hf * float(validation_fraction)))
-    if n_hf < 2:
-        raise ValueError(f"At least two HF points required")
-    n_validation = min(max(1, n_validation), n_hf - 1)
-
-    rng = np.random.default_rng(int(random_seed))
-    order = rng.permutation(n_hf)
-    hf_validation_rows = hf_rows[order[:n_validation]]
-    hf_training_rows = hf_rows[order[n_validation:]]
-
-    print(f"[split] LF training (fidelity=0): {len(lf_rows):,}")
-    print(f"[split] HF training (fidelity=1): {len(hf_training_rows):,}")
-    print(f"[split] HF validation (fidelity=1): {len(hf_validation_rows):,} ({validation_fraction:.2%} requested)")
-
-    return lf_rows, hf_training_rows, hf_validation_rows
-
-def split_hf_training_validation(
-    events: pd.DataFrame,
-    *,
-    validation_fraction: float,
-    random_seed: int,
-) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Keep every LF event for training and split on HF events (returns DataFrame copies).
-
-    Kept for notebooks; the preparation pipeline uses the index version above to avoid the copies.
-    """
-    lf_rows, hf_training_rows, hf_validation_rows = split_hf_training_validation_indices(
-        events, validation_fraction=validation_fraction, random_seed=random_seed,
-    )
-    return (
-        events.iloc[lf_rows].reset_index(drop=True),
-        events.iloc[hf_training_rows].reset_index(drop=True),
-        events.iloc[hf_validation_rows].reset_index(drop=True),
-    )
-
-def plan_pool_blocks(n_rows: int, *, block_size: int) -> tuple[list[tuple[int, int]], int]:
-    """Block boundaries (start, end) and leftover rows, using the same rule as split_pool_into_blocks.
-
-    floor(n_rows / block_size) near-equal blocks, remainder spread so sizes differ by at most one.
-    """
-    if block_size <= 0:
-        raise ValueError("block_size must be positive.")
-    num_blocks = int(n_rows) // int(block_size)
-    if num_blocks == 0:
-        return [], int(n_rows)
-    base_size = int(n_rows) // num_blocks
-    remainder = int(n_rows) % num_blocks
-    plan: list[tuple[int, int]] = []
-    start = 0
-    for block_index in range(num_blocks):
-        end = start + base_size + (1 if block_index < remainder else 0)
-        plan.append((start, end))
-        start = end
-    return plan, int(n_rows) - start
-
-def iter_pool_blocks(table: pd.DataFrame, rows: np.ndarray, plan: Sequence[tuple[int, int]]) -> Iterator[pd.DataFrame]:
-    """Yield one block at a time, gathered from the shared table by row position."""
-    for start, end in plan:
-        yield table.iloc[rows[start:end]].reset_index(drop=True)
 
 def write_h5_class_block(
     *,
@@ -822,25 +600,24 @@ def write_h5_all_class_blocks(
 
     return pd.DataFrame.from_records(records)
 
-def prepare_shell_cnp_data(config: PreparationConfig | str | Path, *, manifest_name: str | None = None, verbose: bool = False) -> PreparationResult:
-    """Run the raw-event -> shell-labelled HDF5 preparation pipeline."""
-    if isinstance(config, (str, Path)):
-        config = build_config(config)
-    config.validate()
-    manifest_name = config.manifest_name if manifest_name is None else str(manifest_name)
-    validation_fraction = config.split.validation_fraction
-    total_start = time.perf_counter()
+@dataclass
+class LabeledEvents:
+    """Every manifest file loaded, shell-labelled and concatenated (one row per interaction)."""
+    events: pd.DataFrame
+    shell_table_by_theta: pd.DataFrame
+    files_loaded: list[Path]
+    total_events_loaded: int
 
-    input_dir = config.file_load.input_dir
-    output_dir = config.output.output_dir
-    output_format = config.output.output_format
 
-    if output_dir.exists():
-        stage_start = log_stage(f"Clearing existing dataset directory: {output_dir}")
-        shutil.rmtree(output_dir)
-        finish_stage(stage_start, "Removed previous shell dataset")
-    output_dir.mkdir(parents=True, exist_ok=True)
-
+def label_manifest_events(
+    input_dir: Path,
+    base_shell: ShellConfig,
+    *,
+    max_rows_per_file: int | None = None,
+    manifest_name: str = MANIFEST_NAME,
+) -> LabeledEvents:
+    """Load each file in the manifest and assign its shell labels. Used for both training and holdout data."""
+    input_dir = Path(input_dir)
     stage_start = log_stage("Loading file manifest")
     input_manifest = load_file_manifest(input_dir, manifest_name=manifest_name)
     finish_stage(
@@ -869,14 +646,14 @@ def prepare_shell_cnp_data(config: PreparationConfig | str | Path, *, manifest_n
         stage_start = log_stage(f"Loading {data_path.name}")
         events = load_event_file(
             data_path,
-            max_rows=config.file_load.max_rows_per_file,
+            max_rows=max_rows_per_file,
             extra_columns=SIM_INPUT_COLUMNS,
         )
         finish_stage(stage_start, f"Loaded {len(events):,} rows")
 
         files_loaded.append(data_path)
         total_events_loaded += int(len(events))
-        shell_cfg = build_shell_config_for_manifest_row(row, config.shell)
+        shell_cfg = build_shell_config_for_manifest_row(row, base_shell)
 
         stage_start = log_stage("Using detector geometry and fidelity from manifest")
         detector_R = float(shell_cfg.R_max)
@@ -937,6 +714,41 @@ def prepare_shell_cnp_data(config: PreparationConfig | str | Path, *, manifest_n
         f"Combined labeled event table has {len(all_events):,} rows",
     )
 
+    return LabeledEvents(
+        events=all_events,
+        shell_table_by_theta=pd.concat(shell_table_parts, ignore_index=True, sort=False) if shell_table_parts else pd.DataFrame(),
+        files_loaded=files_loaded,
+        total_events_loaded=total_events_loaded,
+    )
+
+
+def _reset_dir(path: Path, label: str) -> None:
+    if path.exists():
+        stage_start = log_stage(f"Clearing existing {label} directory: {path}")
+        shutil.rmtree(path)
+        finish_stage(stage_start, f"Removed previous {label}")
+    path.mkdir(parents=True, exist_ok=True)
+
+
+def prepare_shell_cnp_data(config: PreparationConfig, *, verbose: bool = False) -> PreparationResult:
+    """Run the raw-event -> shell-labelled HDF5 preparation pipeline."""
+    config.validate()
+    validation_fraction = config.split.validation_fraction
+    total_start = time.perf_counter()
+
+    output_dir = config.output.output_dir
+    output_format = config.output.output_format
+    _reset_dir(output_dir, "shell dataset")
+
+    labeled = label_manifest_events(
+        config.file_load.input_dir,
+        config.shell,
+        max_rows_per_file=config.file_load.max_rows_per_file,
+    )
+    all_events = labeled.events
+    files_loaded = labeled.files_loaded
+    total_events_loaded = labeled.total_events_loaded
+
     stage_start = log_stage("Splitting only high-fidelity events for validation")
     lf_training_rows, hf_training_rows, hf_validation_rows = split_hf_training_validation_indices(
         all_events,
@@ -966,6 +778,11 @@ def prepare_shell_cnp_data(config: PreparationConfig | str | Path, *, manifest_n
     for label, pool_rows, pool_output_dir, split_name, file_prefix, block_size in pool_specs:
         stage_start = log_stage(f"Writing {label} event-class H5 blocks")
         plan, leftover_rows = plan_pool_blocks(len(pool_rows), block_size=block_size)
+        if len(pool_rows) and not plan:
+            raise ValueError(
+                f"{label} has {len(pool_rows):,} rows, fewer than one block of {block_size:,}; every row would be dropped. "
+                f"Lower the block sizes under [blocks] in configs/{TARGET}/target.toml."
+            )
 
         block_manifest = write_h5_all_class_blocks(
             blocks=iter_pool_blocks(all_events, pool_rows, plan),
@@ -994,12 +811,9 @@ def prepare_shell_cnp_data(config: PreparationConfig | str | Path, *, manifest_n
         save_dataframe(all_events.iloc[hf_training_rows].reset_index(drop=True), output_dir / "hf_training_pool", output_format)
         save_dataframe(all_events.iloc[hf_validation_rows].reset_index(drop=True), output_dir / "hf_validation_pool", output_format)
     else:
-        print(f"Verbose mode off. Skipping writing of perpared events and training pools")
+        print("Verbose mode off. Skipping writing of prepared events and training pools")
 
-    if shell_table_parts:
-        shell_table_by_theta = pd.concat(shell_table_parts, ignore_index=True, sort=False)
-    else:
-        shell_table_by_theta = pd.DataFrame()
+    shell_table_by_theta = labeled.shell_table_by_theta
 
     shell_table_path = save_dataframe(
         shell_table_by_theta,
@@ -1049,6 +863,43 @@ def prepare_shell_cnp_data(config: PreparationConfig | str | Path, *, manifest_n
         manifest_path=Path(manifest_path),
     )
 
+
+def prepare_shell_holdout_blocks(
+    input_dir: Path,
+    output_dir: Path,
+    base_shell: ShellConfig,
+    *,
+    block_size: int,
+    output_format: str = "csv",
+) -> Path:
+    """Label the holdout geometries exactly like training data and write them as HDF5 blocks.
+
+    Nothing is split off or dropped: every event of every holdout file is kept.
+    """
+    output_dir = Path(output_dir)
+    _reset_dir(output_dir, "shell holdout blocks")
+    labeled = label_manifest_events(input_dir, base_shell)
+    events = labeled.events
+
+    stage_start = log_stage("Writing holdout event-class H5 blocks")
+    n_blocks = 0
+    for fidelity in sorted(events["fidelity"].unique()):
+        rows = np.flatnonzero(events["fidelity"].to_numpy() == fidelity)
+        prefix = "hf" if int(fidelity) == 1 else "lf"
+        block_manifest = write_h5_all_class_blocks(
+            blocks=iter_pool_blocks(events, rows, plan_all_rows(len(rows), block_size=block_size)),
+            output_dir=output_dir / prefix,
+            split_name="holdout",
+            file_prefix=f"holdout_{prefix}",
+            theta_headers=THETA_HEADERS,
+            phi_headers=base_shell.phi_headers,
+            n_shells=base_shell.n_shells,
+        )
+        n_blocks += len(block_manifest)
+    save_dataframe(labeled.shell_table_by_theta, output_dir / "shell_table_by_theta", output_format)
+    finish_stage(stage_start, f"{n_blocks} holdout blocks written from {len(labeled.files_loaded)} files")
+    return output_dir
+
 # -----------------------------------------------------------------------------
 # CNP
 # -----------------------------------------------------------------------------
@@ -1065,62 +916,13 @@ class ShellPredictionResults:
     n_groups: int
 
 def compute_shell_class_weights(pool: ShellH5EventPool, *, beta: float = 0.5, max_weight: float | None = 20.0):
-    """Compute the same optional inverse-frequency shell weights as the old pipeline."""
-    import torch
+    """Optional inverse-frequency shell weights ([loss] use_class_weights in target.toml)."""
+    return inverse_frequency_class_weights(
+        pool.files, target_column=TARGET_COLUMN, n_classes=pool.n_shells, beta=beta, max_weight=max_weight,
+    )
 
-    counts = np.zeros(pool.n_shells, dtype=np.float64)
-    for file_path in pool.files:
-        with h5py.File(file_path, "r") as f:
-            target_shell = np.asarray(f[TARGET_COLUMN], dtype=np.int64).reshape(-1)
-        counts += np.bincount(target_shell, minlength=pool.n_shells)
-
-    safe_counts = np.maximum(counts, 1.0)
-    weights = safe_counts ** (-float(beta))
-    present = counts > 0
-    if np.any(present):
-        weights[present] /= weights[present].mean()
-    weights[~present] = 0.0
-    if max_weight is not None:
-        weights = np.clip(weights, 0.0, float(max_weight))
-
-    return torch.tensor(weights, dtype=torch.float32)
-
-def shell_classification_loss(logits, target, *, sigma: float = 1.25, hard_fraction: float = 0.5, class_weights=None):
-    """Shell-aware hard + Gaussian-smoothed categorical cross entropy.
-
-    This preserves the ordered-shell loss from the previous CNP pipeline while
-    keeping that shell-specific assumption outside the generic ``cnp.py``.
-    """
-    import torch
-    import torch.nn.functional as F
-
-    if sigma <= 0:
-        raise ValueError("sigma must be greater than zero")
-    if not 0.0 <= hard_fraction <= 1.0:
-        raise ValueError("hard_fraction must be between 0 and 1")
-
-    target = target.long().reshape(-1)
-    n_shells = logits.shape[-1]
-    shell_indices = torch.arange(n_shells, device=logits.device, dtype=logits.dtype)
-    distances = shell_indices.unsqueeze(0) - target.to(logits.dtype).unsqueeze(1)
-    gaussian_target = torch.exp(-0.5 * torch.square(distances / sigma))
-    gaussian_target = gaussian_target / gaussian_target.sum(
-        dim=-1,
-        keepdim=True,
-    ).clamp_min(1e-12)
-
-    hard_target = F.one_hot(target, num_classes=n_shells).to(dtype=logits.dtype)
-    soft_target = hard_fraction * hard_target + (1.0 - hard_fraction) * gaussian_target
-
-    log_probabilities = F.log_softmax(logits, dim=-1)
-    per_event_loss = -torch.sum(soft_target * log_probabilities, dim=-1)
-
-    if class_weights is not None:
-        weights = class_weights.to(device=logits.device, dtype=logits.dtype)
-        sample_weights = weights[target]
-        return torch.sum(sample_weights * per_event_loss) / sample_weights.sum().clamp_min(1e-12)
-
-    return per_event_loss.mean()
+# Shells are ordered, so neighbouring-shell mistakes are penalised less (see losses.py)
+shell_classification_loss = ordinal_classification_loss
 
 class ShellH5EventPool:
     """
@@ -1240,15 +1042,7 @@ class ShellH5EventPool:
 
             # Geometry and source position go through the generic CNP feature builder; the
             # source direction and E0 are appended afterwards (already O(1) after scaling).
-            n_pos = len(POSITION_HEADERS)
-            if self.phi_headers[:n_pos] != POSITION_HEADERS:
-                raise ValueError(f"phi_headers must start with {POSITION_HEADERS}, got {self.phi_headers}")
-            x = cnp.build_cnp_features(theta, phi[:, :n_pos], r_ref=2200.0, z_ref=2200.0)
-            if phi.shape[1] > n_pos:
-                x = np.concatenate(
-                    [x, scale_extra_inputs(phi[:, n_pos:], self.phi_headers[n_pos:])],
-                    axis=1,
-                ).astype(np.float32)
+            x = build_cnp_inputs(theta, phi, self.phi_headers)
 
         result = (x, target_shell, meta)
         if self.cache_files:
@@ -1663,37 +1457,24 @@ def build_shell_mfgp_validation_data(
     )
 
 # -----------------------------------------------------------------------------
-# Runners
+# Runners (explicit paths and loaded config dicts)
 # -----------------------------------------------------------------------------
 
-def run_shell_cnp_training(shell_config_path: str | Path, cnp_config_path: str | Path) -> cnp.TrainResult:
-    """Wrapper for cnp training with specifically shell inputs"""
-    shell_raw = load_config(shell_config_path)
-    cnp_raw = load_config(cnp_config_path)
-    shell_cfg = shell_raw["shell"]
-    provider_cfg = shell_raw.get("provider", {})
-    loss_cfg = shell_raw.get("loss", {})
-    run_cfg = cnp_raw.get("run", {})
-    training_cfg = cnp_raw.get("training", {})
-    context_cfg = cnp_raw.get("context", {})
-    model_cfg = cnp_raw.get("model", {})
-    optimizer_cfg = cnp_raw.get("optimizer", {})
-
-    prepared_dir = Path(shell_raw["data"]["output_dir"])
-    n_shells = int(shell_cfg.get("n_shells", 100))
-    scale_power = float(shell_cfg.get("scale_power", 1.0 / 3.0))
-
-    shells_for_names = ShellConfig(n_shells=n_shells, scale_power=scale_power)
-    shells_for_names.validate()
-    phi_headers = shells_for_names.phi_headers
+def train_shell_cnp(target_raw: dict, cnp_raw: dict, *, prepared_dir: Path, out_dir: Path) -> cnp.TrainResult:
+    """Train the generic CNP on prepared shell blocks with the shell-aware loss."""
+    shell_cfg = shell_config_from_raw(target_raw)
+    provider_cfg = target_raw.get("provider", {})
+    loss_cfg = target_raw.get("loss", {})
+    kwargs = cnp_training_kwargs(cnp_raw)
+    phi_headers = shell_cfg.phi_headers
 
     providers = build_shell_cnp_providers(
         prepared_dir=prepared_dir,
-        n_shells=n_shells,
+        n_shells=shell_cfg.n_shells,
         phi_headers=phi_headers,
         files_per_batch_train=int(provider_cfg.get("files_per_batch_train", 32)),
         files_per_batch_validation=None if provider_cfg.get("files_per_batch_validation") is None else int(provider_cfg["files_per_batch_validation"]),
-        seed=int(run_cfg.get("seed", 42)),
+        seed=kwargs["seed"],
         cache_training_files=bool(provider_cfg.get("cache_training_files", True)),
     )
 
@@ -1712,46 +1493,26 @@ def run_shell_cnp_training(shell_config_path: str | Path, cnp_config_path: str |
         class_weights=class_weights,
     )
 
-    device = run_cfg.get("device", "auto")
-    if device == "auto":
-        device = None
-
     return cnp.train_cnp(
         train_batch_fn=providers.train_batch_fn,
         validation_batch_fn=providers.validation_batch_fn,
-        epoch_batches_fn=providers.epoch_batches_fn if bool(training_cfg.get("use_full_epochs", False)) else None,
+        epoch_batches_fn=providers.epoch_batches_fn if uses_full_epochs(cnp_raw) else None,
         inference_context_fn=providers.inference_context_fn,
         loss_fn=loss_fn,
-        n_classes=shells_for_names.n_classes,
-        out_dir=Path(run_cfg.get("output_dir", "cnp_outputs")),
-        version=str(run_cfg.get("version", "default")),
-        epochs=int(training_cfg.get("epochs", 15)),
-        steps_per_epoch=int(training_cfg.get("steps_per_epoch", 5000)),
-        batch_size=int(training_cfg.get("batch_size", 12000)),
-        validation_batch_size=None if training_cfg.get("validation_batch_size") is None else int(training_cfg["validation_batch_size"]),
-        context_ratio=float(context_cfg.get("ratio", 1.0 / 3.0)),
-        context_mode=str(context_cfg.get("mode", "random")),
-        inference_context_size=int(context_cfg.get("inference_size", 4096)),
-        learning_rate=float(optimizer_cfg.get("learning_rate", 1e-4)),
-        weight_decay=float(optimizer_cfg.get("weight_decay", 0.0)),
-        repr_dim=int(model_cfg.get("representation_dim", 32)),
-        hidden=int(model_cfg.get("hidden_dim", 128)),
-        dropout=float(model_cfg.get("dropout", 0.1)),
-        monitor_every=int(training_cfg.get("monitor_every", 1000)),
-        seed=int(run_cfg.get("seed", 42)),
-        device=device,
+        n_classes=shell_cfg.n_classes,
+        out_dir=Path(out_dir),
+        version=TARGET,
         input_names=[*THETA_HEADERS, *phi_headers],
-        class_names=[f"shell_{i}" for i in range(1, n_shells + 1)],
+        class_names=[f"shell_{i}" for i in range(1, shell_cfg.n_shells + 1)],
         checkpoint_metadata={
             "distribution": "position_shells",
-            "n_shells": n_shells,
-            "n_classes": shells_for_names.n_classes,
-            "scale_power": scale_power,
+            "n_shells": shell_cfg.n_shells,
+            "n_classes": shell_cfg.n_classes,
+            "scale_power": shell_cfg.scale_power,
             "phi_headers": list(phi_headers),
             "e0_ref": float(E0_REF),
         },
-        warmup_steps=int(training_cfg.get("warmup_steps", 0)),
-        warmup_pool_size=int(training_cfg.get("warmup_pool_size", 8)),
+        **kwargs,
     )
 
 def check_checkpoint_inputs(
@@ -1799,50 +1560,31 @@ def check_checkpoint_inputs(
         )
     return metadata
 
-def run_shell_cnp_prediction(
-    shell_config_path: str | Path,
-    cnp_config_path: str | Path,
+def predict_shell_pool(
+    pool_dir: Path,
     *,
-    split: str = "validation",
-    model_path: str | Path | None = None,
-    output_path: str | Path | None = None,
-    iteration: int = 0
+    target_raw: dict,
+    cnp_raw: dict,
+    model_path: Path,
+    output_path: Path,
+    label: str | None = None,
+    iteration: int = 0,
 ) -> ShellPredictionResults:
-    """Wrapper for CNP prediction based on shells. Handles pool construction, generic CNP inference, shell aggregation, and CSV output."""
-    shell_raw = load_config(shell_config_path)
-    cnp_raw = load_config(cnp_config_path)
-    shell_cfg = shell_raw["shell"]
-    run_cfg = cnp_raw.get("run", {})
-    prediction_cfg = cnp_raw.get("prediction", {})
+    """Run the CNP over every block in pool_dir and write the event-weighted shell distribution per geometry."""
+    shell_cfg = shell_config_from_raw(target_raw)
+    n_shells = shell_cfg.n_shells
+    phi_headers = shell_cfg.phi_headers
+    settings = cnp_prediction_settings(cnp_raw)
+    label = label or Path(pool_dir).name
 
-    n_shells = int(shell_cfg.get("n_shells", 100))
-    prepared_dir = Path(shell_raw["data"]["output_dir"])
-
-    split = split.lower()
-    if split == "training":
-        pool_dir = prepared_dir / "training"
-    elif split == "validation":
-        pool_dir = prepared_dir / "validation"
-    else:
-        raise ValueError("split must be either 'training' or 'validation'")
-
-    phi_headers = ShellConfig(n_shells=n_shells).phi_headers
     pool = ShellH5EventPool(
         pool_dir,
         theta_headers=THETA_HEADERS,
         phi_headers=phi_headers,
         n_shells=n_shells,
-        seed=int(run_cfg.get("seed", 42)),
+        seed=settings.seed,
         cache_files=False,
     )
-
-    cnp_output_dir = Path(run_cfg.get("output_dir", "cnp_outputs"))
-    cnp_output_dir.mkdir(parents=True, exist_ok=True)
-    version = str(run_cfg.get("version", "default"))
-    if model_path is None:
-        model_path = cnp_output_dir / f"cnp_{version}_model.pth"
-    if output_path is None:
-        output_path = cnp_output_dir / (f"cnp_{version}_output.csv" if split == "training" else f"cnp_{version}_output_validation.csv")
 
     model_path = Path(model_path)
     output_path = Path(output_path)
@@ -1851,17 +1593,10 @@ def run_shell_cnp_prediction(
         raise FileNotFoundError(f"CNP model does not exist: {model_path}")
     check_checkpoint_inputs(model_path, phi_headers=phi_headers, n_shells=n_shells)
 
-    device = run_cfg.get("device", "auto")
-    if device == "auto":
-        device = None
-
-    mc_samples = int(prediction_cfg.get("mc_samples", 30))
-    chunk_size = int(prediction_cfg.get("chunk_size", 20000))
-
     accumulators: dict[tuple, dict[str, object]] = {}
     total_events = 0
 
-    pbar = tqdm(pool.iter_file_data(), total=len(pool.files), desc=f"Predicting {split}", unit="file")
+    pbar = tqdm(pool.iter_file_data(), total=len(pool.files), desc=f"Predicting {label}", unit="file")
     for file_path, x, true_shell, meta in pbar:
         n_events = len(true_shell)
         if n_events == 0:
@@ -1869,7 +1604,7 @@ def run_shell_cnp_prediction(
 
         pbar.set_postfix(file=file_path.name, events=f"{n_events:,}")
 
-        prediction = cnp.predict_distribution(model_path=model_path, x=x, mc_samples=mc_samples, chunk_size=chunk_size, device=device)
+        prediction = cnp.predict_distribution(model_path=model_path, x=x, mc_samples=settings.mc_samples, chunk_size=settings.chunk_size, device=settings.device)
 
         probabilities = np.asarray(prediction.probabilities, dtype=np.float64)
         uncertainties = np.asarray(prediction.uncertainty, dtype=np.float64)
@@ -1960,14 +1695,14 @@ def run_shell_cnp_prediction(
             })
 
     if not rows:
-        raise RuntimeError(f"CNP prediction produced no shell rows for split {split!r}")
+        raise RuntimeError(f"CNP prediction produced no shell rows for {label!r}")
 
     prediction_df = pd.DataFrame(rows)
     prediction_df = prediction_df.sort_values(["split_name", "fidelity", "detector_R", "detector_Z", "shell_index"]).reset_index(drop=True)
     prediction_df.to_csv(output_path, index=False)
 
     print()
-    print(f"Prediction split:  {split}")
+    print(f"Prediction set:    {label}")
     print(f"Predicted events:  {total_events:,}")
     print(f"Prediction groups:  {len(accumulators):,}")
     print(f"Saved predictions: {output_path}")
@@ -1978,57 +1713,159 @@ def run_shell_cnp_prediction(
         n_groups=len(accumulators)
     )
 
-def run_shell_mfgp_training(
-    cnp_prediction_path: str | Path,
-    mfgp_config_path: str | Path,
-    *,
-    iteration: int = 0,
-) -> mfgp.MFGPTrainResult:
-    """Train the generic MF-GP using shell containment data."""
-    raw = mfgp.load_config(mfgp_config_path)
-    shell_cfg = raw.get("shell", {})
-    n_shell = int(shell_cfg.get("n_shell", 20))
+
+def shell_n_from_raw(mfgp_raw: dict) -> int:
+    """Outer shell of the containment region the MF-GP learns ([shell] n_shell in mfgp.toml)."""
+    n_shell = int(mfgp_raw.get("shell", {}).get("n_shell", 20))
     if n_shell <= 0:
         raise ValueError(f"MFGP config shell.n_shell must be positive, got {n_shell}")
+    return n_shell
 
-    training_data = build_shell_mfgp_training_data(
-        cnp_prediction_path,
-        shell_n=n_shell,
-        iteration=iteration,
-    )
 
-    return mfgp.run_mfgp_training(
-        mfgp_config_path,
-        training_data,
-    )
+def train_shell_mfgp(cnp_prediction_path: Path, mfgp_raw: dict, *, out_dir: Path, iteration: int = 0) -> mfgp.MFGPTrainResult:
+    """Train the generic MF-GP on shell containment (LF = CNP, HF = raw truth)."""
+    training_data = build_shell_mfgp_training_data(cnp_prediction_path, shell_n=shell_n_from_raw(mfgp_raw), iteration=iteration)
+    return mfgp.run_mfgp_training(mfgp_raw, training_data, output_dir=out_dir, version=TARGET)
 
-def run_shell_mfgp_prediction(
-    cnp_prediction_path: str | Path,
-    mfgp_config_path: str | Path,
+
+def predict_shell_mfgp(
+    cnp_prediction_path: Path,
+    mfgp_raw: dict,
     *,
-    model_path: str | Path,
+    model_path: Path,
+    output_path: Path | None = None,
+    metrics_path: Path | None = None,
     iteration: int = 0,
-    output_path: str | Path | None = None,
-    metrics_path: str | Path | None = None,
 ) -> mfgp.MFGPPredictionResults:
-    """Evaluate a trained generic MF-GP on held-out shell data."""
-    raw = mfgp.load_config(mfgp_config_path)
-    shell_cfg = raw.get("shell", {})
-    n_shell = int(shell_cfg.get("n_shell", 20))
-    if n_shell <= 0:
-        raise ValueError(f"MFGP config shell.n_shell must be positive, got {n_shell}")
-
-    validation_data = build_shell_mfgp_validation_data(
-        cnp_prediction_path,
-        shell_n=n_shell,
-        iteration=iteration,
-    )
-
+    """Evaluate a trained MF-GP against the HF truth in a CNP prediction file."""
+    validation_data = build_shell_mfgp_validation_data(cnp_prediction_path, shell_n=shell_n_from_raw(mfgp_raw), iteration=iteration)
     return mfgp.run_mfgp_prediction(
-        mfgp_config_path,
+        mfgp_raw,
         model_path=model_path,
         x=validation_data.x,
         y_true=validation_data.y_true,
         output_path=output_path,
         metrics_path=metrics_path,
+    )
+
+# -----------------------------------------------------------------------------
+# Stages: what the notebooks call. Each reads configs/shell/*.toml and writes under outputs/<run>/shell/.
+# -----------------------------------------------------------------------------
+
+def paths(run: Run) -> TargetPaths:
+    return run.target(TARGET)
+
+
+def _configs(run: Run) -> tuple[dict, dict, dict]:
+    return (
+        run.config(f"{TARGET}/target.toml"),
+        run.config(f"{TARGET}/cnp.toml"),
+        run.config(f"{TARGET}/mfgp.toml"),
+    )
+
+
+def prepare(run: Run, *, verbose: bool = False) -> PreparationResult:
+    """Simulation CSVs in outputs/<run>/sim/train -> labelled LF/HF training and HF validation HDF5 blocks."""
+    target_raw, _, _ = _configs(run)
+    config = build_config(target_raw, input_dir=run.train_data, output_dir=paths(run).prepared)
+    return prepare_shell_cnp_data(config, verbose=verbose)
+
+
+def train_cnp(run: Run) -> cnp.TrainResult:
+    target_raw, cnp_raw, _ = _configs(run)
+    p = paths(run)
+    return train_shell_cnp(target_raw, cnp_raw, prepared_dir=p.prepared, out_dir=p.cnp)
+
+
+def predict_cnp(run: Run, split: str = "validation") -> ShellPredictionResults:
+    """CNP shell distribution per geometry for the 'training' or 'validation' blocks."""
+    if split not in ("training", "validation"):
+        raise ValueError("split must be either 'training' or 'validation'")
+    target_raw, cnp_raw, _ = _configs(run)
+    p = paths(run)
+    return predict_shell_pool(
+        p.prepared / split,
+        target_raw=target_raw,
+        cnp_raw=cnp_raw,
+        model_path=p.cnp_model,
+        output_path=p.cnp_predictions(split),
+        label=split,
+    )
+
+
+def train_mfgp(run: Run) -> mfgp.MFGPTrainResult:
+    """Fit the MF-GP on the training-split CNP output (run predict_cnp(run, 'training') first)."""
+    _, _, mfgp_raw = _configs(run)
+    p = paths(run)
+    return train_shell_mfgp(p.cnp_predictions("training"), mfgp_raw, out_dir=p.mfgp)
+
+
+def validate_mfgp(run: Run) -> mfgp.MFGPPredictionResults:
+    """MF-GP vs HF truth on the held-out HF validation events (run predict_cnp(run, 'validation') first)."""
+    _, _, mfgp_raw = _configs(run)
+    p = paths(run)
+    return predict_shell_mfgp(
+        p.cnp_predictions("validation"),
+        mfgp_raw,
+        model_path=p.mfgp_model,
+        output_path=p.mfgp / f"mfgp_{TARGET}_validation_predictions.csv",
+    )
+
+
+def predict_holdout(run: Run) -> HoldoutResult:
+    """CNP + MF-GP on the holdout geometries (outputs/<run>/sim/holdout), compared with their HF truth.
+
+    The holdout files go through the same labelling and HDF5 path as training data, so the CNP sees
+    identical inputs. Outputs land in outputs/<run>/shell/holdout/.
+    """
+    target_raw, cnp_raw, mfgp_raw = _configs(run)
+    p = paths(run)
+    blocks = target_raw.get("blocks", {})
+    block_size = int(blocks.get("validation_block_size") or blocks.get("hf_block_size", 100000))
+    output_format = str(target_raw.get("data", {}).get("output_format", "csv"))
+
+    blocks_dir = prepare_shell_holdout_blocks(
+        run.holdout_data,
+        p.holdout / "blocks",
+        shell_config_from_raw(target_raw),
+        block_size=block_size,
+        output_format=output_format,
+    )
+    cnp_result = predict_shell_pool(
+        blocks_dir,
+        target_raw=target_raw,
+        cnp_raw=cnp_raw,
+        model_path=p.cnp_model,
+        output_path=p.cnp_predictions("holdout"),
+        label="holdout",
+    )
+    mfgp_result = predict_shell_mfgp(
+        cnp_result.prediction_path,
+        mfgp_raw,
+        model_path=p.mfgp_model,
+        output_path=p.holdout / f"mfgp_{TARGET}_holdout_predictions.csv",
+    )
+    if mfgp_result.metrics:
+        m = mfgp_result.metrics
+        print(f"[holdout] MF-GP RMSE={m['rmse']:.4g} | MAE={m['mae']:.4g} | R2={m['r2']:.4f} | 1σ coverage={m['coverage_1sigma']:.3f}")
+    return HoldoutResult(
+        cnp_prediction_path=cnp_result.prediction_path,
+        n_events=cnp_result.n_events,
+        n_geometries=cnp_result.n_groups,
+        mfgp=mfgp_result,
+    )
+
+
+def mfgp_grid(run: Run, *, n: int = 120, pad: float = 100.0) -> mfgp.MFGPPredictionResults:
+    """MF-GP mean/uncertainty on a (detector_R, detector_Z) grid reaching `pad` mm past the HF training points."""
+    _, _, mfgp_raw = _configs(run)
+    p = paths(run)
+    hf = pd.read_csv(p.mfgp / f"mfgp_{TARGET}_training_predictions.csv")
+    return predict_mfgp_grid(
+        p.mfgp_model,
+        mfgp_raw,
+        r_max=float(hf["detector_R"].max()) + pad,
+        z_max=float(hf["detector_Z"].max()) + pad,
+        n=n,
+        output_path=p.mfgp / f"mfgp_{TARGET}_grid_predictions.csv",
     )

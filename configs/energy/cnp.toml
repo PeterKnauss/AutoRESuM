@@ -1,0 +1,35 @@
+# CNP settings for this target. Files are written to outputs/<run>/<target>/cnp/.
+
+[run]
+seed = 42
+device = "cuda"  # "auto", "cuda", or "cpu"
+
+[training]
+epochs = 5
+use_full_epochs = false  # false = sample steps_per_epoch random batches; true = one full pass per epoch
+steps_per_epoch = 1000
+monitor_every = 1000
+batch_size = 5000
+# validation_batch_size = 300
+
+# Warmup
+warmup_steps = 300
+warmup_pool_size = 20
+
+[context]
+ratio = 0.3333333333333333
+mode = "random"  # "random" or "fixed"
+inference_size = 8192  # events saved in the checkpoint as the portable inference context
+
+[model]
+representation_dim = 128
+hidden_dim = 512
+dropout = 0.10
+
+[optimizer]
+learning_rate = 1.0e-3
+weight_decay = 0.0
+
+[prediction]
+mc_samples = 30     # MC-dropout passes per event
+chunk_size = 20000  # events per forward pass

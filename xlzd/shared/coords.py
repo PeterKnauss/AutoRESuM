@@ -1,8 +1,6 @@
-"""Centered theta definitions and membership utilities."""
+"""Axial distance from the detector center (data are stored bottom-origin, centre at z_center)."""
 
 from __future__ import annotations
-
-from dataclasses import asdict, dataclass
 
 import numpy as np
 import pandas as pd

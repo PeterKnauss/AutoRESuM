@@ -102,8 +102,10 @@ class MFGPPredictionResults:
 # -----------------------------------------------------------------------------
 # Config
 # -----------------------------------------------------------------------------
-def load_config(path: str | Path) -> dict:
-    """Load a TOML or JSON configuration file."""
+def load_config(path: str | Path | dict) -> dict:
+    """Load a TOML or JSON configuration file. An already-loaded dict is returned unchanged."""
+    if isinstance(path, dict):
+        return path
     path = Path(path)
 
     if not path.exists():
@@ -452,10 +454,16 @@ def _coerce_prediction_input(x: np.ndarray | pd.DataFrame, input_names: Sequence
 # Runners
 # -----------------------------------------------------------------------------
 def run_mfgp_training(
-    config_path: str | Path,
-    training_data: MFGPTrainingData
+    config_path: str | Path | dict,
+    training_data: MFGPTrainingData,
+    *,
+    output_dir: str | Path | None = None,
+    version: str | None = None,
 ) -> MFGPTrainResult:
-    """Train one generic two-level autoregressive MF-GP in linear target space."""
+    """Train one generic two-level autoregressive MF-GP in linear target space.
+
+    output_dir / version override [run] output_dir / version in the config.
+    """
 
     raw = load_config(config_path)
 
@@ -466,10 +474,10 @@ def run_mfgp_training(
 
     training_data.validate()
 
-    output_dir = Path(run_cfg.get("output_dir", "mfgp_outputs"))
+    output_dir = Path(output_dir if output_dir is not None else run_cfg.get("output_dir", "mfgp_outputs"))
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    version = str(run_cfg.get("version", "default"))
+    version = str(version if version is not None else run_cfg.get("version", "default"))
     random_state = int(run_cfg.get("random_state", 42))
     verbose = bool(run_cfg.get("verbose", True))
 
@@ -552,7 +560,7 @@ def run_mfgp_training(
         "version": version,
         "checkpoint_format": MFGP_CHECKPOINT_FORMAT,
         "checkpoint_path": str(model_path),
-        "config_path": str(Path(config_path)),
+        "config_path": None if isinstance(config_path, dict) else str(Path(config_path)),
         "input_names": list(training_data.input_names),
         "input_dim": int(input_dim),
         "target_space": "linear",
@@ -588,7 +596,7 @@ def run_mfgp_training(
 
 
 def run_mfgp_prediction(
-    config_path: str | Path, 
+    config_path: str | Path | dict, 
     *, model_path: str | Path,
     x: np.ndarray | pd.DataFrame, 
     y_true: np.ndarray | None = None, 
@@ -647,7 +655,8 @@ def run_mfgp_prediction(
         resolved_output_path = Path(output_path)
 
     elif bool(prediction_cfg.get("save_predictions", True)):
-        output_dir = Path(run_cfg.get("output_dir", "mfgp_outputs"))
+        # Default: next to the model file, unless the config names an output_dir
+        output_dir = Path(run_cfg.get("output_dir", Path(model_path).parent))
         output_dir.mkdir(parents=True, exist_ok=True)
 
         version = str(run_cfg.get("version", bundle.get("version", "default")))

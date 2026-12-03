@@ -1,11 +1,11 @@
+# MF-GP settings for the shell target. Files are written to outputs/<run>/shell/mfgp/.
+
 [run]
-version = "mfgp_energy_band"
-output_dir = "../outputs/energy/mfgp"
 random_state = 42
 verbose = true
 
 [shell]
-n_shell = 52 # Shell number to count as outer end of fiducial volume
+n_shell = 52  # MF-GP scalar = probability of landing in shells 1..n_shell
 
 [training]
 min_lf_points = 4

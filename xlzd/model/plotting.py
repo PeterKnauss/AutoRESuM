@@ -3,14 +3,14 @@ Visualization utilities for the XLZD CNP / shell workflow.
 
 This module is intentionally visualization-only.
 
-Shell definitions and shell assignment are owned by ``position_shells.py``.
+Shell definitions and shell assignment are owned by ``xlzd/model/targets/shell.py``.
 This file may construct a ShellConfig for a plot, but it does not independently
 implement shell boundaries or shell membership.
 """
 
 from __future__ import annotations
 
-import glob, sys
+import glob
 from pathlib import Path
 from typing import Optional, Sequence
 
@@ -21,26 +21,12 @@ from scipy.optimize import curve_fit
 from matplotlib.colors import LogNorm
 from matplotlib.ticker import FuncFormatter
 
-def find_repo_root(start: Path | None=None) -> Path:
-    """Find the repository root containing the generic CNP and MF-GP modules."""
-    start = (start or Path.cwd()).resolve()
-    for candidate in [start, *start.parents]:
-        if (candidate / 'cnp.py').exists() and (candidate / 'mfgp.py').exists():
-            return candidate
-    raise RuntimeError('Could not find the XLZD repo root from the current working directory.')
-
-
-REPO_ROOT = find_repo_root()
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-
-from positional_shells.shells import (
+from xlzd.model.targets.shell import (
     ShellConfig,
     build_shell_table,
     positive_shells_for_block,
 )
-
-from common.theta import add_centered_z_coordinate
+from xlzd.shared.coords import add_centered_z_coordinate
 
 
 # -----------------------------------------------------------------------------
@@ -340,7 +326,7 @@ def plot_input_shell_occupancy(
     Plot the true shell occupancy of raw input events.
 
     Shell construction and shell membership are delegated to
-    ``position_shells.py``.
+    ``xlzd/model/targets/shell.py``.
 
     Parameters
     ----------
@@ -383,7 +369,7 @@ def plot_input_shell_occupancy(
     shell_cfg.validate()
 
     # Centered-z calculation is shared preprocessing; shell definitions and
-    # assignments remain in position_shells.py.
+    # assignments remain in xlzd/model/targets/shell.py.
     shell_df = add_centered_z_coordinate(
         df,
         float(z_center),

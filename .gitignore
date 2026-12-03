@@ -1,33 +1,36 @@
-.vscode/
-n cache
-__pycache__/
-*.py[cod]
+# Run outputs (simulation data, prepared HDF5, models, plots)
+outputs/
 
-# Jupyter
-.ipynb_checkpoints/
-**/.ipynb_checkpoints/
-
-# Simulation / ML data
-data/**/
-outputs/**/
-**/*Results
-
-# Generated data files
-*.h5
+# Geant4 builds and scratch
+xlzd/sim/build/
 *.root
 
-# Model checkpoints
+# Generated data / model files anywhere else
+*.h5
 *.pth
 *.ckpt
 *.joblib
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Jupyter
+.ipynb_checkpoints/
 
 # Logs / temporary files
 *.log
 *.tmp
 *.swp
 
-# OS/editor junk
+# OS / editor
 .DS_Store
 Thumbs.db
 .vscode/
+.idea/
 
+# Machine-specific path overrides
+configs/paths.local.toml

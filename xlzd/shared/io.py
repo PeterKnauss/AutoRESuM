@@ -2,21 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Sequence
 
 import numpy as np
 import pandas as pd
 
-from .config import EVENT_ID_COLUMN, EXPECTED_COLUMNS, FileLoadConfig
-
-try:
-    from tqdm.auto import tqdm
-except Exception:  # pragma: no cover - fallback when tqdm is unavailable
-    def tqdm(iterable, **_: object):  # type: ignore[misc]
-        return iterable
-
+from xlzd.shared.config import EVENT_ID_COLUMN, EXPECTED_COLUMNS
 
 def _try_read_table(path: Path, nrows: Optional[int]) -> pd.DataFrame:
     """Read a tabular event file with a couple of delimiter/header strategies."""
@@ -111,16 +103,6 @@ def _normalize_columns(df: pd.DataFrame, path: Path, extra_columns: Sequence[str
     return normalized
 
 
-def infer_component_name(path: Path) -> str:
-    """Infer detector component name from the file stem."""
-
-    stem = path.stem
-    marker = "_2447keVgamma"
-    if marker in stem:
-        return stem.split(marker, maxsplit=1)[0]
-    return stem
-
-
 def load_event_file(path: Path, *, max_rows: Optional[int] = None, extra_columns: Sequence[str] = ()) -> pd.DataFrame:
     """Load a single event file and append metadata columns.
 
@@ -131,7 +113,6 @@ def load_event_file(path: Path, *, max_rows: Optional[int] = None, extra_columns
     df = _normalize_columns(raw, path, extra_columns)
     df["r"] = np.sqrt(df["x"].to_numpy() ** 2 + df["y"].to_numpy() ** 2)
     df["s_r"] = np.sqrt(df["sx"].to_numpy() ** 2 + df["sy"].to_numpy() ** 2)
-    df["source_component"] = infer_component_name(path)
     df["source_file"] = path.name
     return df
 

@@ -1,23 +1,23 @@
+# Shell target: which nested cylindrical shell each interaction lands in.
+# Input data and output folders come from the run (outputs/<run>/sim/train -> outputs/<run>/shell/).
+
 [data]
-input_dir = "/home/pknauss/XLZD/data/BandDistributionData/train_data"
-manifest = "file_manifest.csv"
-output_dir = "../outputs/shell"
 output_format = "csv"
-# max_rows_per_file = 750000  # Optional. Leave this line out to read every event.
+# max_rows_per_file = 750000  # Optional. Leave out to read every row.
 
 [shell]
 n_shells = 100
-scale_power = 0.3333333333333333
+scale_power = 0.3333333333333333  # shell i boundary = (R, Z) * (i / n_shells)^scale_power
 min_candidate_events = 1
 
 [split]
-validation_fraction = 0.40
+validation_fraction = 0.40  # fraction of HF events held out for CNP / MF-GP validation
 random_seed = 42
 
 [blocks]
 lf_block_size = 20000
 hf_block_size = 100000
-# validation_block_size = 100000  # Leave absent to use hf_block_size for validation.
+# validation_block_size = 100000  # Leave out to use hf_block_size (also used for holdout blocks).
 
 [provider]
 files_per_batch_train = 32
@@ -25,8 +25,8 @@ files_per_batch_validation = 16
 cache_training_files = true
 
 [loss]
-sigma = 1.25
-hard_fraction = 0.50
+sigma = 1.25          # Gaussian width (in shells) of the smoothed target
+hard_fraction = 0.50  # 1.0 = plain cross entropy
 use_class_weights = false
 class_weight_beta = 0.50
 class_weight_max = 20.0

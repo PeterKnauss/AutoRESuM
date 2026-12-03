@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xlzd"
+version = "0.1.0"
+description = "XLZD Geant4 simulation + CNP/MF-GP surrogate pipeline"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "pandas",
+    "scipy",
+    "scikit-learn",
+    "joblib",
+    "matplotlib",
+    "h5py",
+    "torch",
+    "tqdm",
+    "uproot",
+    "tomli; python_version < '3.11'",
+]
+
+[project.optional-dependencies]
+notebooks = ["jupyter", "ipykernel"]
+parquet = ["pyarrow"]
+
+[tool.setuptools.packages.find]
+include = ["xlzd*"]
+
+[tool.setuptools.package-data]
+"xlzd.sim" = ["line_tables/*.txt"]
