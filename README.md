@@ -74,12 +74,9 @@ shell.predict_holdout(run)
 
 For each geometry the sweep runs Geant4 and clusters deposits within 5 mm. Clusters below `min_energy_MeV`
 (0.01) are not written. The CSV `R<r>_H<h>_F<fidelity>.csv` goes straight to `sim/train/` or `sim/holdout/`,
-and its row (`filename, R, Z, z_center, fidelity`) is added to that folder's `file_manifest.csv`. The ROOT file
-is deleted.
-
-Coordinates stay as simulated: centred on the origin, so `z_center = 0`. The model only uses distances from
-`z_center`, so no conversion is needed. Older bottom-origin data also works, provided its manifest says
-`z_center = H`.
+and its row (`filename, R, Z, fidelity`) is added to that folder's `file_manifest.csv`. The ROOT file is
+deleted. Coordinates stay as simulated, with the detector centred on the origin, which is what the model
+assumes: no conversion step.
 
 `sim/design.csv` lists every geometry, and `sim/sweep_log.csv` records events, clusters, timing and seeds
 for each one. Holdout geometries are never trained on.
@@ -95,8 +92,8 @@ output collapses to the MF-GP scalar:
 
 | target | CNP class | MF-GP scalar (per geometry) |
 |---|---|---|
-| `shell` | which of 100 nested cylindrical shells an interaction lands in | P(shells 1..`n_shell`), `shell/mfgp.toml` |
-| `energy` | energy deposited inside the inner `inner_fraction` of the volume | P(energy in `target_energy ± target_half_width`) |
+| `shell` | which of 100 nested cylindrical shells an interaction (cluster) lands in | P(shells 1..`n_shell`), `shell/mfgp.toml` |
+| `energy` | energy a Geant4 event deposits inside the inner `inner_fraction` of the volume | P(energy in `target_energy ± target_half_width`) |
 
 CNP inputs: geometry (R, H), source position (fractional), source direction, E0. The LF points come from the
 CNP and the HF points from the simulation truth. `predict_holdout` labels the holdout files the same way as the

@@ -95,37 +95,35 @@ def _prediction_meta_array(meta: dict[str, np.ndarray], key: str, n_events: int,
 
 
 def load_file_manifest(input_dir: Path, manifest_name: str = MANIFEST_NAME) -> pd.DataFrame:
-    """Read file_manifest.csv: filename, R, Z (half-height), z_center (0 if absent), fidelity (0 LF, 1 HF)."""
+    """Read file_manifest.csv: filename, R, Z (half-height), fidelity (0 LF, 1 HF)."""
     manifest_path = input_dir / manifest_name
     if not manifest_path.exists():
         raise FileNotFoundError(f"Missing manifest file {manifest_path}")
     manifest = pd.read_csv(manifest_path,
                            na_values=["", "None", "none", "NULL", "null", "NaN", "nan"],
                            keep_default_na=True)
-    if "z_center" not in manifest.columns:
-        manifest["z_center"] = 0.0  # simulation output is centred on the origin
-
-    required = {"filename", "R", "Z", "z_center", "fidelity"}
+    if "z_center" in manifest.columns and (manifest["z_center"] != 0).any():
+        raise ValueError(f"{manifest_path} has a non-zero z_center: data must be centred on the origin, as simulated.")
+    required = {"filename", "R", "Z", "fidelity"}
     missing = required - set(manifest.columns)
     if missing:
         raise ValueError(f"Manifest is missing required columns {sorted(missing)}")
 
     manifest = manifest.copy()
     manifest["filename"] = manifest["filename"].astype(str).str.strip()
-    for column in ("R", "Z", "z_center"):
+    for column in ("R", "Z"):
         manifest[column] = pd.to_numeric(manifest[column], errors="coerce")
     manifest["fidelity"] = _validate_fidelity_series(
         manifest["fidelity"],
         context="file_manifest.csv",
     )
-    if manifest[["R", "Z", "z_center"]].isna().any().any():
-        raise ValueError("Manifest contains missing/non-numeric R, Z, or z_center values")
+    if manifest[["R", "Z"]].isna().any().any():
+        raise ValueError("Manifest contains missing/non-numeric R or Z values")
     if manifest["filename"].isna().any() or (manifest["filename"] == "").any():
         raise ValueError("Manifest contains missing filename values.")
     manifest["filename"] = manifest["filename"].astype(str)
     manifest["R"] = manifest["R"].astype(float)
     manifest["Z"] = manifest["Z"].astype(float)
-    manifest["z_center"] = manifest["z_center"].astype(float)
     manifest["fidelity"] = manifest["fidelity"].astype(np.int32)
 
     return manifest
@@ -225,7 +223,7 @@ def add_local_direction_features(df: pd.DataFrame) -> pd.DataFrame:
     s_r = np.hypot(sx, sy)
     on_axis = s_r <= 1e-9
     radial = np.where(on_axis, np.hypot(dx, dy), (dx * sx + dy * sy) / np.where(on_axis, 1.0, s_r))
-    side = np.where(df["s_z_signed"].to_numpy(dtype=float) < 0.0, -1.0, 1.0)
+    side = np.where(df["sz"].to_numpy(dtype=float) < 0.0, -1.0, 1.0)
     out = df.copy()
     out["dir_r"] = radial
     out["dir_z"] = dz * side

@@ -63,7 +63,6 @@ class EnergyConfig:
     """Physics configuration for fiducial-volume energy binning."""
     R_max: float | None = None
     Z_max: float | None = None
-    z_center: float | None = None
     inner_fraction: float = 0.1
     n_energy_bins: int = 100
     energy_min: float = 0.0
@@ -184,7 +183,6 @@ def energy_config_from_raw(raw: dict) -> EnergyConfig:
     cfg = EnergyConfig(
         R_max=None,
         Z_max=None,
-        z_center=None,
         inner_fraction=float(energy.get('inner_fraction', 0.1)),
         n_energy_bins=int(energy.get('n_energy_bins', 100)),
         energy_min=float(energy.get('energy_min', 0.0)),
@@ -230,7 +228,6 @@ def build_energy_config_for_manifest_row(row: pd.Series, base_energy_cfg: Energy
     cfg = EnergyConfig(
         R_max=float(row['R']),
         Z_max=float(row['Z']),
-        z_center=float(row['z_center']),
         inner_fraction=base_energy_cfg.inner_fraction,
         n_energy_bins=base_energy_cfg.n_energy_bins,
         energy_min=base_energy_cfg.energy_min,
@@ -256,8 +253,6 @@ def inside_fiducial_volume(df: pd.DataFrame, energy_cfg: EnergyConfig) -> np.nda
     missing = required - set(df.columns)
     if missing:
         raise ValueError(f'Dataframe is missing deposition columns {sorted(missing)}')
-    if energy_cfg.z_center is None:
-        raise ValueError('z_center must be set before applying the fiducial volume')
     if 'r' in df.columns:
         r = df['r'].to_numpy(dtype=float)
     else:
@@ -265,7 +260,7 @@ def inside_fiducial_volume(df: pd.DataFrame, energy_cfg: EnergyConfig) -> np.nda
     if Z_FROM_CENTER_COLUMN in df.columns:
         z_from_center = df[Z_FROM_CENTER_COLUMN].to_numpy(dtype=float)
     else:
-        z_from_center = np.abs(df['z'].to_numpy(dtype=float) - float(energy_cfg.z_center))
+        z_from_center = np.abs(df['z'].to_numpy(dtype=float))
     R_fid, Z_fid = fiducial_dimensions(energy_cfg)
     return (r <= R_fid) & (z_from_center <= Z_fid)
 def build_energy_bin_table(energy_cfg: EnergyConfig) -> pd.DataFrame:
@@ -336,7 +331,7 @@ def build_energy_event_block(*, block_df: pd.DataFrame, energy_cfg: EnergyConfig
     missing = required - set(block_df.columns)
     if missing:
         raise ValueError(f'Block is missing required columns: {sorted(missing)}. Direction and E0 inputs need CSVs with dirX, dirY, dirZ and E0 columns.')
-    work = add_centered_z_coordinate(block_df, float(energy_cfg.z_center))
+    work = add_centered_z_coordinate(block_df)
     if 's_r' not in work.columns:
         work['s_r'] = np.sqrt(np.square(work['sx'].to_numpy(dtype=float)) + np.square(work['sy'].to_numpy(dtype=float)))
     missing_features = [c for c in feature_columns if c not in work.columns and c not in DIRECTION_HEADERS]
@@ -350,8 +345,7 @@ def build_energy_event_block(*, block_df: pd.DataFrame, energy_cfg: EnergyConfig
     source_total_outer_hits = source_total_hits - source_total_inner_hits
     direction_agg = {}
     if use_direction:
-        work['s_z_signed'] = work['sz'].to_numpy(dtype=float) - float(energy_cfg.z_center)
-        direction_agg = {c: (c, 'first') for c in [*RAW_DIRECTION_COLUMNS, 's_z_signed']}
+        direction_agg = {c: (c, 'first') for c in RAW_DIRECTION_COLUMNS}
     grouped = work.groupby(EVENT_ID_COLUMN, sort=False, dropna=False)
     event_df = grouped.agg(
         sx=('sx', 'first'),
@@ -400,7 +394,7 @@ def assign_energy_bins_for_file(*, events: pd.DataFrame, energy_cfg: EnergyConfi
     return block.valid_events.reset_index(drop=True)
 def compact_energy_events(events: pd.DataFrame, *, source_categories: Sequence[str] | None = None) -> pd.DataFrame:
     """Keep only the columns the HDF5 blocks need, in compact dtypes."""
-    float32_cols = ['detector_R', 'detector_Z', 'detector_z_center', 'fiducial_R', 'fiducial_Z', 'inner_fraction', *POSITION_HEADERS, *DIRECTION_HEADERS]
+    float32_cols = ['detector_R', 'detector_Z', 'fiducial_R', 'fiducial_Z', 'inner_fraction', *POSITION_HEADERS, *DIRECTION_HEADERS]
     float64_cols = ['E0', 'weight', FIDUCIAL_ENERGY_COLUMN, TOTAL_ENERGY_COLUMN]
     int32_cols = [TARGET_COLUMN, 'fidelity', 'n_inner_hits', 'n_outer_hits', 'n_total_hits', 'source_total_inner_hits', 'source_total_outer_hits', 'source_total_hits']
     int64_cols = [EVENT_ID_COLUMN, 'original_event_id']
@@ -487,7 +481,6 @@ def write_h5_all_class_blocks(
             'split_name': np.asarray([split_name] * len(block_df), dtype='S'),
             'detector_R': block_df['detector_R'].to_numpy(dtype=np.float32),
             'detector_Z': block_df['detector_Z'].to_numpy(dtype=np.float32),
-            'detector_z_center': block_df['detector_z_center'].to_numpy(dtype=np.float32),
             'fiducial_R': block_df['fiducial_R'].to_numpy(dtype=np.float32),
             'fiducial_Z': block_df['fiducial_Z'].to_numpy(dtype=np.float32),
             'inner_fraction': block_df['inner_fraction'].to_numpy(dtype=np.float32),
@@ -565,10 +558,9 @@ def label_manifest_events(input_dir: Path, base_energy: EnergyConfig, *, max_row
         total_rows_loaded += int(len(events))
         detector_R = float(energy_cfg.R_max)
         detector_Z = float(energy_cfg.Z_max)
-        z_center = float(energy_cfg.z_center)
         R_fid, Z_fid = fiducial_dimensions(energy_cfg)
         stage_start = log_stage('Building inner-detector energy classes')
-        events = add_centered_z_coordinate(events, z_center)
+        events = add_centered_z_coordinate(events)
         hit_mask = inside_fiducial_volume(events, energy_cfg)
         total_hits = int(len(events))
         inner_hits = int(np.count_nonzero(hit_mask))
@@ -583,7 +575,6 @@ def label_manifest_events(input_dir: Path, base_energy: EnergyConfig, *, max_row
                 'fidelity': fidelity,
                 'detector_R': detector_R,
                 'detector_Z': detector_Z,
-                'detector_z_center': z_center,
                 'fiducial_R': R_fid,
                 'fiducial_Z': Z_fid,
                 'inner_fraction': float(energy_cfg.inner_fraction),
@@ -600,7 +591,6 @@ def label_manifest_events(input_dir: Path, base_energy: EnergyConfig, *, max_row
         prepared_events['fidelity'] = fidelity
         prepared_events['detector_R'] = detector_R
         prepared_events['detector_Z'] = detector_Z
-        prepared_events['detector_z_center'] = z_center
         prepared_events['fiducial_R'] = R_fid
         prepared_events['fiducial_Z'] = Z_fid
         prepared_events['inner_fraction'] = float(energy_cfg.inner_fraction)
@@ -620,7 +610,6 @@ def label_manifest_events(input_dir: Path, base_energy: EnergyConfig, *, max_row
         bin_table['fidelity'] = fidelity
         bin_table['detector_R'] = detector_R
         bin_table['detector_Z'] = detector_Z
-        bin_table['detector_z_center'] = z_center
         bin_table['fiducial_R'] = R_fid
         bin_table['fiducial_Z'] = Z_fid
         bin_table['inner_fraction'] = float(energy_cfg.inner_fraction)
@@ -1236,7 +1225,6 @@ def predict_energy_pool(pool_dir: Path, *, target_raw: dict, cnp_raw: dict, mode
         fidelity = _prediction_meta_array(meta, 'fidelity', n_events, file_path=file_path).astype(np.int32)
         detector_R = _prediction_meta_array(meta, 'detector_R', n_events, file_path=file_path).astype(float)
         detector_Z = _prediction_meta_array(meta, 'detector_Z', n_events, file_path=file_path).astype(float)
-        detector_z_center = _prediction_meta_array(meta, 'detector_z_center', n_events, file_path=file_path).astype(float)
         inner_fraction = _prediction_meta_array(meta, 'inner_fraction', n_events, file_path=file_path).astype(float)
         event_weight = _prediction_meta_array(meta, 'weight', n_events, file_path=file_path).astype(float) if 'weight' in meta else np.ones(n_events)
         group_data = pd.DataFrame(
@@ -1245,11 +1233,10 @@ def predict_energy_pool(pool_dir: Path, *, target_raw: dict, cnp_raw: dict, mode
                 'fidelity': fidelity,
                 'detector_R': detector_R,
                 'detector_Z': detector_Z,
-                'detector_z_center': detector_z_center,
                 'inner_fraction': inner_fraction,
             }
         )
-        group_columns = ['split_name', 'fidelity', 'detector_R', 'detector_Z', 'detector_z_center', 'inner_fraction']
+        group_columns = ['split_name', 'fidelity', 'detector_R', 'detector_Z', 'inner_fraction']
         for group_key, indices in group_data.groupby(group_columns, sort=False).indices.items():
             indices = np.asarray(indices, dtype=np.int64)
             if not isinstance(group_key, tuple):
@@ -1272,7 +1259,7 @@ def predict_energy_pool(pool_dir: Path, *, target_raw: dict, cnp_raw: dict, mode
         total_events += n_events
     rows: list[dict] = []
     for group_key, state in accumulators.items():
-        split_value, fidelity_value, detector_R_value, detector_Z_value, detector_z_center_value, inner_fraction_value = group_key
+        split_value, fidelity_value, detector_R_value, detector_Z_value, inner_fraction_value = group_key
         n_samples = int(state['n_samples'])
         if n_samples <= 0:
             continue
@@ -1290,7 +1277,6 @@ def predict_energy_pool(pool_dir: Path, *, target_raw: dict, cnp_raw: dict, mode
                     'n_samples': n_samples,
                     'detector_R': float(detector_R_value),
                     'detector_Z': float(detector_Z_value),
-                    'detector_z_center': float(detector_z_center_value),
                     'inner_fraction': float(inner_fraction_value),
                     'energy_unit': bin_cfg.energy_unit,
                     'target_energy': float(bin_cfg.target_energy),

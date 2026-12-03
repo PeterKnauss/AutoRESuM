@@ -8,8 +8,7 @@ import pandas as pd
 
 from xlzd.shared.paths import MANIFEST_NAME
 
-MANIFEST_COLUMNS = ["filename", "R", "Z", "z_center", "fidelity"]
-Z_CENTER = 0.0  # the simulated detector is centred on the origin
+MANIFEST_COLUMNS = ["filename", "R", "Z", "fidelity"]
 
 
 def file_name(radius: int, half_height: int, fidelity: int) -> str:
@@ -26,11 +25,11 @@ def read_manifest(data_dir: Path) -> pd.DataFrame:
 
 
 def add_to_manifest(data_dir: Path, filename: str, radius: float, half_height: float, fidelity: int) -> Path:
-    """Add or replace one file's row (geometry, z_center = 0, fidelity)."""
+    """Add or replace one file's row (geometry and fidelity)."""
     data_dir = Path(data_dir)
     manifest = read_manifest(data_dir)
     manifest = manifest[manifest["filename"] != filename]
-    row = pd.DataFrame([[filename, radius, half_height, Z_CENTER, int(fidelity)]], columns=MANIFEST_COLUMNS)
+    row = pd.DataFrame([[filename, radius, half_height, int(fidelity)]], columns=MANIFEST_COLUMNS)
     manifest = pd.concat([manifest, row], ignore_index=True) if len(manifest) else row
     manifest = manifest.sort_values(["fidelity", "R", "Z"], kind="mergesort").reset_index(drop=True)
     path = data_dir / MANIFEST_NAME

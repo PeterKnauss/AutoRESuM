@@ -307,31 +307,24 @@ def plot_input_shell_occupancy(
     *,
     R_max: float | None = None,
     Z_max: float | None = None,
-    z_center: float | None = None,
 ) -> None:
-    """Plot the true shell occupancy of simulation CSVs; geometry defaults to the data's extent around z = 0."""
+    """Plot the true shell occupancy of simulation CSVs; geometry defaults to the data's extent."""
     df = _load_plot_dataframe(inpath)
-    if z_center is None:
-        z_center = 0.0
     if R_max is None:
         R_max = float(np.ceil(df["r"].max()))
     if Z_max is None:
-        Z_max = float(np.ceil(np.abs(df["z"] - z_center).max()))
+        Z_max = float(np.ceil(np.abs(df["z"]).max()))
 
     shell_cfg = ShellConfig(
         R_max=float(R_max),
         Z_max=float(Z_max),
         n_shells=int(nshells),
         min_candidate_events=1,
-        z_center=float(z_center),
         scale_power=float(scale_power),
     )
     shell_cfg.validate()
 
-    shell_df = add_centered_z_coordinate(
-        df,
-        float(z_center),
-    )
+    shell_df = add_centered_z_coordinate(df)
 
     shell_table = build_shell_table(
         shell_df,

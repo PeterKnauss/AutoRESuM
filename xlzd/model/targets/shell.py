@@ -62,12 +62,11 @@ TARGET_COLUMN = "target_shell"
 
 @dataclass
 class ShellConfig:
-    """Shell settings; R_max, Z_max and z_center are filled in per geometry."""
+    """Shell settings; R_max and Z_max are filled in per geometry."""
     R_max: float | None = None
     Z_max: float | None = None
     n_shells: int = 100
     min_candidate_events: int = 25
-    z_center: float | None = None
     scale_power: float = 1.0 / 3.0
 
     def validate(self) -> None:
@@ -195,7 +194,6 @@ def shell_config_from_raw(raw: dict) -> ShellConfig:
         Z_max=None,
         n_shells=int(shell.get("n_shells", 100)),
         min_candidate_events=int(shell.get("min_candidate_events", 25)),
-        z_center=None,
         scale_power=float(shell.get("scale_power", 1.0 / 3.0)),
     )
     cfg.validate()
@@ -207,7 +205,6 @@ def build_shell_config_for_manifest_row(row: pd.Series, base_shell_cfg: ShellCon
         Z_max=float(row["Z"]),
         n_shells=base_shell_cfg.n_shells,
         min_candidate_events=base_shell_cfg.min_candidate_events,
-        z_center=float(row["z_center"]),
         scale_power=base_shell_cfg.scale_power,
     )
 
@@ -300,7 +297,6 @@ def add_shell_input_features(
     df: pd.DataFrame,
     *,
     phi_headers: Sequence[str] = PHI_HEADERS,
-    z_center: float | None = None,
 ) -> pd.DataFrame:
     """Add the derived CNP inputs s_r, dir_r and dir_z."""
     use_direction = any(c in DIRECTION_HEADERS for c in phi_headers)
@@ -323,11 +319,6 @@ def add_shell_input_features(
         work["s_r"] = np.hypot(work["sx"].to_numpy(dtype=float), work["sy"].to_numpy(dtype=float))
 
     if use_direction:
-        if z_center is None and "detector_z_center" in work.columns and len(work):
-            z_center = float(work["detector_z_center"].iloc[0])
-        if z_center is None:
-            raise ValueError("z_center is required to build direction features")
-        work["s_z_signed"] = work["sz"].to_numpy(dtype=float) - float(z_center)
         work = add_local_direction_features(work)
 
     return work
@@ -375,9 +366,8 @@ def assign_shell_labels_for_file(
     events: pd.DataFrame,
     shell_table_df: pd.DataFrame,
     phi_headers: Sequence[str] = PHI_HEADERS,
-    z_center: float | None = None,
 ) -> pd.DataFrame:
-    work = add_shell_input_features(events, phi_headers=phi_headers, z_center=z_center)
+    work = add_shell_input_features(events, phi_headers=phi_headers)
     if EVENT_ID_COLUMN in work.columns:
         work["original_event_id"] = work[EVENT_ID_COLUMN].to_numpy()
     else:
@@ -410,7 +400,7 @@ def assign_shell_labels_for_file(
 
 def compact_shell_events(events: pd.DataFrame, *, source_categories: Sequence[str] | None = None) -> pd.DataFrame:
     """Keep only the columns the HDF5 blocks need, in compact dtypes."""
-    float32_cols = ["detector_R", "detector_Z", "detector_z_center", *POSITION_HEADERS, *DIRECTION_HEADERS]
+    float32_cols = ["detector_R", "detector_Z", *POSITION_HEADERS, *DIRECTION_HEADERS]
     float64_cols = ["E0", "weight"]
     int32_cols = [TARGET_COLUMN, "shell_index", "fidelity"]
     int64_cols = [EVENT_ID_COLUMN, "original_event_id"]
@@ -532,7 +522,6 @@ def write_h5_all_class_blocks(
             "split_name": np.asarray([split_name] * len(block_df), dtype="S"),
             "detector_R": block_df["detector_R"].to_numpy(dtype=np.float32),
             "detector_Z": block_df["detector_Z"].to_numpy(dtype=np.float32),
-            "detector_z_center": block_df["detector_z_center"].to_numpy(dtype=np.float32),
         }
         if "E0" in block_df.columns:
             meta["E0"] = block_df["E0"].to_numpy(dtype=np.float64)
@@ -628,19 +617,17 @@ def label_manifest_events(
         stage_start = log_stage("Using detector geometry and fidelity from manifest")
         detector_R = float(shell_cfg.R_max)
         detector_Z = float(shell_cfg.Z_max)
-        z_center = float(shell_cfg.z_center)
-        events = add_centered_z_coordinate(events, z_center)
+        events = add_centered_z_coordinate(events)
 
         events["source_file"] = source_name
         events["fidelity"] = fidelity
         events["detector_R"] = detector_R
         events["detector_Z"] = detector_Z
-        events["detector_z_center"] = z_center
 
         finish_stage(
             stage_start,
             f"Using manifest values: fidelity={fidelity}, "
-            f"z_center={z_center:.6g}, R={detector_R:.6g}, Z={detector_Z:.6g}",
+            f"R={detector_R:.6g}, Z={detector_Z:.6g}",
         )
 
         stage_start = log_stage("Building shell table and assigning target shells")
@@ -650,14 +637,12 @@ def label_manifest_events(
         shell_table_out["fidelity"] = fidelity
         shell_table_out["detector_R"] = detector_R
         shell_table_out["detector_Z"] = detector_Z
-        shell_table_out["detector_z_center"] = z_center
         shell_table_parts.append(shell_table_out)
 
         labeled_events = assign_shell_labels_for_file(
             events=events,
             shell_table_df=shell_table_df,
             phi_headers=shell_cfg.phi_headers,
-            z_center=z_center,
         )
         finish_stage(
             stage_start,
@@ -1562,7 +1547,6 @@ def predict_shell_pool(
         fidelity = _prediction_meta_array(meta, "fidelity", n_events, file_path=file_path).astype(np.int32)
         detector_R = _prediction_meta_array(meta, "detector_R", n_events, file_path=file_path).astype(float)
         detector_Z = _prediction_meta_array(meta, "detector_Z", n_events, file_path=file_path).astype(float)
-        detector_z_center = _prediction_meta_array(meta, "detector_z_center", n_events, file_path=file_path).astype(float)
         event_weight = (
             _prediction_meta_array(meta, "weight", n_events, file_path=file_path).astype(float)
             if "weight" in meta
@@ -1576,9 +1560,8 @@ def predict_shell_pool(
             "fidelity": fidelity,
             "detector_R": detector_R,
             "detector_Z": detector_Z,
-            "detector_z_center": detector_z_center
         })
-        group_columns = ["split_name", "fidelity", "detector_R", "detector_Z", "detector_z_center"]
+        group_columns = ["split_name", "fidelity", "detector_R", "detector_Z"]
 
         for group_key, indices in group_data.groupby(group_columns, sort=False).indices.items():
             indices = np.asarray(indices, dtype=np.int64)
@@ -1607,7 +1590,7 @@ def predict_shell_pool(
 
     rows: list[dict] = []
     for group_key, state in accumulators.items():
-        split_value, fidelity_value, detector_R_value, detector_Z_value, detector_z_center_value = group_key
+        split_value, fidelity_value, detector_R_value, detector_Z_value = group_key
         n_samples = int(state["n_samples"])
 
         if n_samples <= 0:
@@ -1627,7 +1610,6 @@ def predict_shell_pool(
                 "n_samples": n_samples,
                 "detector_R": float(detector_R_value),
                 "detector_Z": float(detector_Z_value),
-                "detector_z_center": float(detector_z_center_value),
                 "shell_index": class_index + 1,
                 "y_cnp": float(y_cnp[class_index]),
                 "y_cnp_err": float(y_cnp_err[class_index]),

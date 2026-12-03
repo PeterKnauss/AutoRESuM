@@ -46,7 +46,7 @@ def _normalize_columns(df: pd.DataFrame, path: Path, extra_columns: Sequence[str
         "eventid": EVENT_ID_COLUMN,
         "event_id": EVENT_ID_COLUMN,
         "global_event_id": EVENT_ID_COLUMN,
-        "clusterID": EVENT_ID_COLUMN,
+        "eventID": EVENT_ID_COLUMN,
         "eTPC": "ETPC",
         "etpc": "ETPC",
         "Etpc": "ETPC",
