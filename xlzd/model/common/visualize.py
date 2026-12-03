@@ -105,6 +105,19 @@ def _mfgp_frame(result_or_frame):
 # -----------------------------------------------------------------------------
 # Plot Utilities
 # -----------------------------------------------------------------------------
+# Font sizes shared by the plots below. Raise these to make text larger everywhere.
+TITLE_FS = 18
+SUPTITLE_FS = 20
+LABEL_FS = 16
+TICK_FS = 14
+LEGEND_FS = 13
+
+
+def _style_axis(ax) -> None:
+    """Apply the shared tick-label font size to an axis."""
+    ax.tick_params(axis="both", which="major", labelsize=TICK_FS)
+
+
 def _exponential(x: np.ndarray, amplitude: float, exponent: float) -> np.ndarray:
     """Exponential model used only for the shell-occupancy visualization."""
     return amplitude * np.exp(exponent * x)
@@ -199,8 +212,8 @@ def plot_shell_histogram(
 
     ax.hist(data, bins=bins, edgecolor="black")
     ax.set_xlim(shell_start - 0.5, shell_end + 0.5)
-    ax.set_xlabel("Shell Number")
-    ax.set_ylabel("Count")
+    ax.set_xlabel("Shell Number", fontsize=LABEL_FS)
+    ax.set_ylabel("Count", fontsize=LABEL_FS)
     ax.set_title(title)
     ax.grid(True, alpha=0.3)
     ax.set_axisbelow(True)
@@ -279,31 +292,32 @@ def plot_cnp_pred_shell_occupancy(
     max_val = float(positive_values.max()) if len(positive_values) else 1.0
 
     ax_truth.bar(shell_numbers, true_counts, edgecolor="black")
-    ax_truth.set_title("True Shell Distribution")
-    ax_truth.set_ylabel("Event Count")
+    ax_truth.set_title("True Shell Distribution", fontsize=TITLE_FS)
+    ax_truth.set_ylabel("Event Count", fontsize=LABEL_FS)
     ax_truth.set_yscale("log")
     ax_truth.set_ylim(1, max(1.0, max_val))
 
     ax_predicted.bar(shell_numbers, predicted_counts, edgecolor="black")
-    ax_predicted.set_title("Summed Predicted Shell Probabilities")
-    ax_predicted.set_ylabel("Expected Count")
+    ax_predicted.set_title("Summed Predicted Shell Probabilities", fontsize=TITLE_FS)
+    ax_predicted.set_ylabel("Expected Count", fontsize=LABEL_FS)
     ax_predicted.set_yscale("log")
     ax_predicted.set_ylim(1, max(1.0, max_val))
 
     ax_difference.bar(shell_numbers, percent_difference, edgecolor="black")
     ax_difference.axhline(0.0, linewidth=1.0)
-    ax_difference.set_title("Shell Difference: Predicted - True")
-    ax_difference.set_xlabel("Shell Number")
-    ax_difference.set_ylabel("Percent Difference (%)")
+    ax_difference.set_title("Shell Difference: Predicted - True", fontsize=TITLE_FS)
+    ax_difference.set_xlabel("Shell Number", fontsize=LABEL_FS)
+    ax_difference.set_ylabel("Percent Difference (%)", fontsize=LABEL_FS)
 
     axes = [ax_truth, ax_predicted, ax_difference]
     for ax in axes:
         ax.set_xlim(0.5, shell_end + 0.5)
         ax.grid(True, which="major", alpha=0.3)
         ax.set_axisbelow(True)
+        _style_axis(ax)
 
-    fig.suptitle("CNP Predicted vs True Shell Occupancy", fontsize=14)
-    fig.tight_layout()
+    fig.suptitle("CNP Predicted vs True Shell Occupancy", fontsize=SUPTITLE_FS)
+    fig.tight_layout(rect=(0, 0, 1, 0.96))
 
     if outpath is not None:
         outpath = Path(outpath)
@@ -434,16 +448,18 @@ def plot_input_shell_occupancy(
             f"Regression: {amplitude:.4g} * e^({exponent:.4g}x)",
             xy=(0.05, 0.90),
             xycoords="axes fraction",
+            fontsize=LEGEND_FS,
         )
     except (RuntimeError, ValueError, FloatingPointError) as exc:
         print(f"[warn] Exponential shell-occupancy fit failed: {exc}")
 
     ax.grid(True, alpha=0.3)
     ax.set_axisbelow(True)
-    ax.set_xlabel("Shell Number")
-    ax.set_ylabel("Count")
-    ax.set_title("Shell Occupation")
+    ax.set_xlabel("Shell Number", fontsize=LABEL_FS)
+    ax.set_ylabel("Count", fontsize=LABEL_FS)
+    ax.set_title("Shell Occupation", fontsize=TITLE_FS)
     ax.set_xlim(0.5, nshells + 0.5)
+    _style_axis(ax)
 
     fig.tight_layout()
 
@@ -549,22 +565,22 @@ def plot_cnp_energy_distribution(
     max_val = float(positive_values.max()) if len(positive_values) else 1.0
 
     ax_truth.bar(energy, true_counts, width=widths, edgecolor="black")
-    ax_truth.set_title("True Energy Distribution")
-    ax_truth.set_ylabel("Event Count")
+    ax_truth.set_title("True Energy Distribution", fontsize=TITLE_FS)
+    ax_truth.set_ylabel("Event Count", fontsize=LABEL_FS)
     ax_truth.set_yscale("log")
     ax_truth.set_ylim(1, max(1.0, max_val))
 
     ax_predicted.bar(energy, predicted_counts, width=widths, edgecolor="black")
-    ax_predicted.set_title("Summed Predicted Energy Probabilities")
-    ax_predicted.set_ylabel("Expected Count")
+    ax_predicted.set_title("Summed Predicted Energy Probabilities", fontsize=TITLE_FS)
+    ax_predicted.set_ylabel("Expected Count", fontsize=LABEL_FS)
     ax_predicted.set_yscale("log")
     ax_predicted.set_ylim(1, max(1.0, max_val))
 
     ax_difference.bar(energy, percent_difference, width=widths, edgecolor="black")
     ax_difference.axhline(0.0, linewidth=1.0)
-    ax_difference.set_title("Energy Difference: Predicted - True")
-    ax_difference.set_xlabel("Deposited Energy")
-    ax_difference.set_ylabel("Percent Difference (%)")
+    ax_difference.set_title("Energy Difference: Predicted - True", fontsize=TITLE_FS)
+    ax_difference.set_xlabel("Deposited Energy", fontsize=LABEL_FS)
+    ax_difference.set_ylabel("Percent Difference (%)", fontsize=LABEL_FS)
 
     axes = [ax_truth, ax_predicted, ax_difference]
     energy_min = float(energy_totals["energy_low"].min())
@@ -574,9 +590,10 @@ def plot_cnp_energy_distribution(
         ax.set_xlim(energy_min, energy_max)
         ax.grid(True, which="major", alpha=0.3)
         ax.set_axisbelow(True)
+        _style_axis(ax)
 
-    fig.suptitle("CNP Predicted vs True Inner-Detector Energy Distribution", fontsize=14)
-    fig.tight_layout()
+    fig.suptitle("CNP Predicted vs True Inner-Detector Energy Distribution", fontsize=SUPTITLE_FS)
+    fig.tight_layout(rect=(0, 0, 1, 0.96))
 
     if outpath is not None:
         outpath = Path(outpath)
@@ -594,8 +611,14 @@ def plot_mfgp_mean_uncertainty(
     y_col="detector_Z",
     hf_points=None,
     outpath=None,
+    x_lim=None,
+    y_lim=None,
 ):
-    """Plot MF-GP predicted HF mean and 1-sigma uncertainty over a 2D grid."""
+    """Plot MF-GP predicted HF mean and relative 1-sigma uncertainty over a 2D grid.
+
+    The right panel shows ``100 * mf_std / |mf_prediction|`` (percent), i.e. the
+    uncertainty relative to the predicted mean at the same grid point. Axes are in mm.
+    """
     df = _mfgp_frame(grid_result)
 
     required = {x_col, y_col, "mf_prediction", "mf_std"}
@@ -613,13 +636,20 @@ def plot_mfgp_mean_uncertainty(
     std = df["mf_std"].to_numpy(dtype=float).reshape(len(y), len(x))
 
     mean_eps = _positive_plot_floor(mean)
-    std_eps = _positive_plot_floor(std)
-
     mean_plot = np.maximum(mean, mean_eps)
-    std_plot = np.maximum(std, std_eps)
+
+    # Relative uncertainty (%) = sigma / |mean| at each grid point. Points where the
+    # mean is exactly zero (or non-finite) have no defined ratio and are left blank.
+    abs_mean = np.abs(mean)
+    rel_pct = np.full_like(std, np.nan, dtype=float)
+    np.divide(100.0 * std, abs_mean, out=rel_pct, where=(abs_mean > 0) & np.isfinite(std))
+    rel_pct = np.where(np.isfinite(rel_pct) & (rel_pct > 0), rel_pct, np.nan)
+    if np.all(np.isnan(rel_pct)):
+        raise ValueError("Relative uncertainty is undefined everywhere (mean is zero or std is non-positive)")
+    std_plot = np.ma.masked_invalid(rel_pct)
 
     mean_min, mean_max = mean_plot.min(), mean_plot.max()
-    std_min, std_max = std_plot.min(), std_plot.max()
+    std_min, std_max = float(np.nanmin(rel_pct)), float(np.nanmax(rel_pct))
 
     if np.isclose(mean_min, mean_max):
         mean_max = mean_min * 1.01
@@ -629,7 +659,7 @@ def plot_mfgp_mean_uncertainty(
     mean_levels = np.geomspace(mean_min, mean_max, 25)
     std_levels = np.geomspace(std_min, std_max, 25)
 
-    fig, axes = plt.subplots(1, 2, figsize=(14, 5.5), sharex=True, sharey=True)
+    fig, axes = plt.subplots(1, 2, figsize=(16, 6.5), sharex=True, sharey=True)
 
     im0 = axes[0].contourf(x, y, mean_plot, levels=mean_levels,
                            norm=LogNorm(vmin=mean_min, vmax=mean_max))
@@ -639,14 +669,16 @@ def plot_mfgp_mean_uncertainty(
     cbar0 = fig.colorbar(im0, ax=axes[0])
     cbar1 = fig.colorbar(im1, ax=axes[1])
     
-    cbar0.set_label("MF-GP prediction")
-    cbar1.set_label("1σ uncertainty")
-    
+    cbar0.set_label("MF-GP prediction", fontsize=LABEL_FS)
+    cbar1.set_label("Relative 1σ uncertainty (%)", fontsize=LABEL_FS)
+
     _format_log_colorbar(cbar0, mean_min, mean_max)
     _format_log_colorbar(cbar1, std_min, std_max)
+    cbar0.ax.tick_params(labelsize=TICK_FS)
+    cbar1.ax.tick_params(labelsize=TICK_FS)
 
-    axes[0].set_title("Predicted HF Mean")
-    axes[1].set_title("Predicted HF Uncertainty")
+    axes[0].set_title("Predicted HF Mean", fontsize=TITLE_FS)
+    axes[1].set_title("Predicted HF Relative Uncertainty", fontsize=TITLE_FS)
 
     if hf_points is not None:
         if isinstance(hf_points, pd.DataFrame):
@@ -657,16 +689,23 @@ def plot_mfgp_mean_uncertainty(
         for ax in axes:
             ax.scatter(points[:, 0], points[:, 1], facecolors="white",
                        edgecolors="black", s=35, label=f"HF training points (n={len(points)})")
-            ax.legend()
+            ax.legend(fontsize=LEGEND_FS)
 
     for ax in axes:
-        ax.set_xlabel(x_col)
-        ax.set_ylabel(y_col)
-        ax.set_xlim(0, x.max())
-        ax.set_ylim(0, y.max())
+        ax.set_xlabel(f"{x_col} (mm)", fontsize=LABEL_FS)
+        ax.set_ylabel(f"{y_col} (mm)", fontsize=LABEL_FS)
+        if not x_lim: 
+            ax.set_xlim(0, x.max())
+        else: 
+            ax.set_xlim(x_lim[0], x_lim[1])
+        if not y_lim:
+            ax.set_ylim(0, y.max())
+        else:
+            ax.set_ylim(y_lim[0], y_lim[1])
         ax.grid(alpha=0.2)
+        _style_axis(ax)
 
-    fig.suptitle("MF-GP High-Fidelity Prediction")
+    fig.suptitle("MF-GP High-Fidelity Prediction", fontsize=SUPTITLE_FS)
     fig.tight_layout()
 
     if outpath is not None:

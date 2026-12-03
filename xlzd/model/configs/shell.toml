@@ -1,9 +1,9 @@
 [data]
-input_dir = "home/klz/Data/pknauss/XLZD_sim_data/train_data_energy"
+input_dir = "/home/pknauss/XLZD/data/BandDistributionData/train_data"
 manifest = "file_manifest.csv"
 output_dir = "../outputs/shell"
 output_format = "csv"
-# max_rows_per_file = 100000  # Optional. Leave this line out to read every event.
+# max_rows_per_file = 750000  # Optional. Leave this line out to read every event.
 
 [shell]
 n_shells = 100

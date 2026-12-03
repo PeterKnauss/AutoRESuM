@@ -1,5 +1,5 @@
 [run]
-version = "mfgp_v1"
+version = "mfgp_energy_band"
 output_dir = "../outputs/energy/mfgp"
 random_state = 42
 verbose = true
@@ -13,10 +13,10 @@ min_hf_points = 4
 require_axis_span = true
 
 [model]
-alpha_lf_floor = 0.75
-alpha_hf = 0.75
+alpha_lf_floor = 0.25
+alpha_hf = 0.25
 kernel_noise = 1e-9
-kernel_noise_lim = [1e-10, 1e-8]
+kernel_noise_lim = [1e-10, 1e-3]
 
 [prediction]
 sigma = 1.0

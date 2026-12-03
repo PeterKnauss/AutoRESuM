@@ -200,8 +200,8 @@ def _prediction_meta_array(meta: dict[str, np.ndarray], key: str, n_events: int,
     return values
 def print_summary(
     *, files_loaded: list[Path], total_rows_loaded: int, total_events_prepared: int,
-    lf_training_pool: pd.DataFrame, hf_training_pool: pd.DataFrame,
-    hf_validation_pool: pd.DataFrame, block_summaries: dict[str, dict[str, int | tuple[int, int]]],
+    lf_training_pool: pd.DataFrame | np.ndarray, hf_training_pool: pd.DataFrame | np.ndarray,
+    hf_validation_pool: pd.DataFrame | np.ndarray, block_summaries: dict[str, dict[str, int | tuple[int, int]]],
     energy_cfg: EnergyConfig, validation_fraction: float,
 ) -> None:
     print('\n=== XLZD Fiducial Energy Distribution Summary ===')
@@ -510,34 +510,81 @@ def assign_energy_bins_for_file(*, events: pd.DataFrame, energy_cfg: EnergyConfi
     """Prepare event-level energy-bin labels for one source file."""
     block = build_energy_event_block(block_df=events, energy_cfg=energy_cfg, feature_columns=phi_headers, keep_event_data=True)
     return block.valid_events.reset_index(drop=True)
-def split_hf_training_validation(events: pd.DataFrame, *, validation_fraction: float, random_seed: int) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Keep LF events for training and split HF events into train/validation pools."""
+def compact_energy_events(events: pd.DataFrame, *, source_categories: Sequence[str] | None = None) -> pd.DataFrame:
+    """Keep only the columns the H5 blocks need, and store them compactly.
+
+    Intermediate columns (raw positions and direction cosines, s_z_signed, ...) are not needed
+    after the features are built. Continuous geometry and input columns become float32, which is
+    what the H5 files store anyway, so the written blocks are unchanged. Energies, E0 and weight
+    stay float64 because they are written to the block meta at that precision.
+    """
+    float32_cols = ['detector_R', 'detector_Z', 'detector_z_center', 'fiducial_R', 'fiducial_Z', 'inner_fraction', *POSITION_HEADERS, *DIRECTION_HEADERS]
+    float64_cols = ['E0', 'weight', FIDUCIAL_ENERGY_COLUMN, TOTAL_ENERGY_COLUMN]
+    int32_cols = [TARGET_COLUMN, 'fidelity', 'n_inner_hits', 'n_outer_hits', 'n_total_hits', 'source_total_inner_hits', 'source_total_outer_hits', 'source_total_hits']
+    int64_cols = [EVENT_ID_COLUMN, 'original_event_id']
+    data: dict[str, object] = {}
+    for cols, dtype in ((int64_cols, np.int64), (int32_cols, np.int32), (float32_cols, np.float32), (float64_cols, np.float64)):
+        for col in cols:
+            if col in events.columns and col not in data:
+                data[col] = events[col].to_numpy(dtype=dtype)
+    if 'source_file' in events.columns:
+        values = events['source_file'].astype(str)
+        data['source_file'] = pd.Categorical(values, categories=list(source_categories)) if source_categories is not None else values.astype('category')
+    return pd.DataFrame(data)
+def split_hf_training_validation_indices(events: pd.DataFrame, *, validation_fraction: float, random_seed: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Index version of the LF/HF split: returns row positions into ``events`` instead of copies.
+
+    Same seeded permutation as before, so each pool holds exactly the same rows in the same order.
+    """
     if 'fidelity' not in events.columns:
         raise ValueError('Events are missing the fidelity column')
-    events = events.copy()
-    events['fidelity'] = _validate_fidelity_series(events['fidelity'], context='Prepared events')
+    fidelity = _validate_fidelity_series(events['fidelity'], context='Prepared events').to_numpy()
     if not 0.0 < float(validation_fraction) < 1.0:
         raise ValueError('Validation fraction must be between 0 and 1')
-    lf_training = events[events['fidelity'] == 0].copy()
-    hf_events = events[events['fidelity'] == 1].copy().reset_index(drop=True)
-    if hf_events.empty:
+    lf_rows = np.flatnonzero(fidelity == 0)
+    hf_rows = np.flatnonzero(fidelity == 1)
+    if hf_rows.size == 0:
         raise ValueError('No HF events were found')
-    n_hf = len(hf_events)
+    n_hf = int(hf_rows.size)
     if n_hf < 2:
         raise ValueError('At least two HF events are required')
     n_validation = int(round(n_hf * float(validation_fraction)))
     n_validation = min(max(1, n_validation), n_hf - 1)
     rng = np.random.default_rng(int(random_seed))
     order = rng.permutation(n_hf)
-    validation_idx = order[:n_validation]
-    training_idx = order[n_validation:]
-    hf_training = hf_events.iloc[training_idx].copy().reset_index(drop=True)
-    hf_validation = hf_events.iloc[validation_idx].copy().reset_index(drop=True)
-    lf_training = lf_training.reset_index(drop=True)
-    print(f'[split] LF training (fidelity=0): {len(lf_training):,}')
-    print(f'[split] HF training (fidelity=1): {len(hf_training):,}')
-    print(f'[split] HF validation (fidelity=1): {len(hf_validation):,} ({validation_fraction:.2%} requested)')
-    return (lf_training, hf_training, hf_validation)
+    hf_validation_rows = hf_rows[order[:n_validation]]
+    hf_training_rows = hf_rows[order[n_validation:]]
+    print(f'[split] LF training (fidelity=0): {len(lf_rows):,}')
+    print(f'[split] HF training (fidelity=1): {len(hf_training_rows):,}')
+    print(f'[split] HF validation (fidelity=1): {len(hf_validation_rows):,} ({validation_fraction:.2%} requested)')
+    return (lf_rows, hf_training_rows, hf_validation_rows)
+def split_hf_training_validation(events: pd.DataFrame, *, validation_fraction: float, random_seed: int) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Keep LF events for training and split HF events into train/validation pools (DataFrame copies).
+
+    Kept for notebooks; the preparation pipeline uses the index version above to avoid the copies.
+    """
+    lf_rows, hf_training_rows, hf_validation_rows = split_hf_training_validation_indices(events, validation_fraction=validation_fraction, random_seed=random_seed)
+    return (events.iloc[lf_rows].reset_index(drop=True), events.iloc[hf_training_rows].reset_index(drop=True), events.iloc[hf_validation_rows].reset_index(drop=True))
+def plan_pool_blocks(n_rows: int, *, block_size: int) -> tuple[list[tuple[int, int]], int]:
+    """Block boundaries (start, end) and leftover rows, using the same rule as split_pool_into_blocks."""
+    if block_size <= 0:
+        raise ValueError('block_size must be positive.')
+    num_blocks = int(n_rows) // int(block_size)
+    if num_blocks == 0:
+        return ([], int(n_rows))
+    base_size = int(n_rows) // num_blocks
+    remainder = int(n_rows) % num_blocks
+    plan: list[tuple[int, int]] = []
+    start = 0
+    for block_index in range(num_blocks):
+        end = start + base_size + (1 if block_index < remainder else 0)
+        plan.append((start, end))
+        start = end
+    return (plan, int(n_rows) - start)
+def iter_pool_blocks(table: pd.DataFrame, rows: np.ndarray, plan: Sequence[tuple[int, int]]) -> Iterator[pd.DataFrame]:
+    """Yield one block at a time, gathered from the shared table by row position."""
+    for start, end in plan:
+        yield table.iloc[rows[start:end]].reset_index(drop=True)
 def write_h5_class_block(
     *, output_path: Path, theta: np.ndarray, phi: np.ndarray, energy_bin: np.ndarray,
     theta_headers: Sequence[str], phi_headers: Sequence[str], meta: dict[str, np.ndarray],
@@ -570,7 +617,7 @@ def write_h5_class_block(
         for key, value in meta.items():
             meta_group.create_dataset(key, data=_as_h5_array(value), compression='gzip', compression_opts=4)
 def write_h5_all_class_blocks(
-    *, blocks: Sequence[pd.DataFrame], output_dir: Path, split_name: str, file_prefix: str,
+    *, blocks: Iterable[pd.DataFrame], output_dir: Path, split_name: str, file_prefix: str,
     theta_headers: Sequence[str], phi_headers: Sequence[str], n_energy_bins: int,
 ) -> pd.DataFrame:
     """Write all prepared blocks and return their manifest table."""
@@ -672,6 +719,7 @@ def prepare_energy_cnp_data(config: PreparationConfig | str | Path, *, manifest_
     finish_stage(stage_start, f'Loaded {len(input_manifest)} manifest rows from {input_dir / manifest_name}')
     files_loaded: list[Path] = []
     prepared_event_parts: list[pd.DataFrame] = []
+    source_categories = [str(name) for name in input_manifest['filename']]
     bin_table_parts: list[pd.DataFrame] = []
     hit_summary_records: list[dict[str, object]] = []
     total_rows_loaded = 0
@@ -755,33 +803,33 @@ def prepare_energy_cnp_data(config: PreparationConfig | str | Path, *, manifest_
         bin_table['inner_fraction'] = float(energy_cfg.inner_fraction)
         bin_table_parts.append(bin_table)
         if not prepared_events.empty:
-            prepared_event_parts.append(prepared_events)
+            prepared_event_parts.append(compact_energy_events(prepared_events, source_categories=source_categories))
         del events, prepared_events, bin_table
     stage_start = log_stage('Concatenating energy-class events across detector geometries')
     if not prepared_event_parts:
         raise RuntimeError('No energy-class events were produced from the manifest')
     all_events = pd.concat(prepared_event_parts, ignore_index=True, sort=False)
+    prepared_event_parts.clear()  # release the per-file tables now that they are in all_events
     all_events['mixed_event_index'] = np.arange(len(all_events), dtype=np.int64)
     all_events[EVENT_ID_COLUMN] = all_events['mixed_event_index']
     all_events['fidelity'] = _validate_fidelity_series(all_events['fidelity'], context='Combined prepared events')
     finish_stage(stage_start, f'Combined event table has {len(all_events):,} rows')
     stage_start = log_stage('Splitting only high-fidelity events for validation')
-    lf_training_pool, hf_training_pool, hf_validation_pool = split_hf_training_validation(all_events, validation_fraction=validation_fraction, random_seed=config.split.random_seed)
+    lf_training_rows, hf_training_rows, hf_validation_rows = split_hf_training_validation_indices(all_events, validation_fraction=validation_fraction, random_seed=config.split.random_seed)
     finish_stage(stage_start, 'HF split complete')
     validation_block_size = config.sampling.hf_block_size if config.sampling.validation_block_size is None else config.sampling.validation_block_size
     pool_specs = (
-        ('LF training', lf_training_pool, output_dir / 'training' / 'lf', 'training', 'lf', config.sampling.lf_block_size),
-        ('HF training', hf_training_pool, output_dir / 'training' / 'hf', 'training', 'hf', config.sampling.hf_block_size),
-        ('HF validation', hf_validation_pool, output_dir / 'validation' / 'hf', 'validation', 'hf', validation_block_size),
+        ('LF training', lf_training_rows, output_dir / 'training' / 'lf', 'training', 'lf', config.sampling.lf_block_size),
+        ('HF training', hf_training_rows, output_dir / 'training' / 'hf', 'training', 'hf', config.sampling.hf_block_size),
+        ('HF validation', hf_validation_rows, output_dir / 'validation' / 'hf', 'validation', 'hf', validation_block_size),
     )
     manifest_parts: list[pd.DataFrame] = []
     block_summaries: dict[str, dict[str, int | tuple[int, int]]] = {}
-    for label, pool_df, pool_output_dir, split_name, file_prefix, block_size in pool_specs:
+    for label, pool_rows, pool_output_dir, split_name, file_prefix, block_size in pool_specs:
         stage_start = log_stage(f'Writing {label} event-class H5 blocks')
-        block_result = split_pool_into_blocks(pool_df, block_size=block_size)
-        blocks = list(block_result.blocks)
+        plan, leftover_rows = plan_pool_blocks(len(pool_rows), block_size=block_size)
         block_manifest = write_h5_all_class_blocks(
-            blocks=blocks,
+            blocks=iter_pool_blocks(all_events, pool_rows, plan),
             output_dir=pool_output_dir,
             split_name=split_name,
             file_prefix=file_prefix,
@@ -791,14 +839,15 @@ def prepare_energy_cnp_data(config: PreparationConfig | str | Path, *, manifest_
         )
         if not block_manifest.empty:
             manifest_parts.append(block_manifest)
-        block_summaries[label] = {'block_count': int(len(blocks)), 'size_range': block_range(blocks), 'leftover_rows': int(block_result.leftover_rows)}
+        sizes = [end - start for start, end in plan]
+        block_summaries[label] = {'block_count': int(len(plan)), 'size_range': (int(min(sizes)), int(max(sizes))) if sizes else (0, 0), 'leftover_rows': int(leftover_rows)}
         finish_stage(stage_start, f'{len(block_manifest)} {label} blocks written')
     stage_start = log_stage('Writing pool tables and manifests')
     if verbose:
         save_dataframe(all_events, output_dir / 'processed_all_events', output_format)
-        save_dataframe(lf_training_pool, output_dir / 'lf_training_pool', output_format)
-        save_dataframe(hf_training_pool, output_dir / 'hf_training_pool', output_format)
-        save_dataframe(hf_validation_pool, output_dir / 'hf_validation_pool', output_format)
+        save_dataframe(all_events.iloc[lf_training_rows].reset_index(drop=True), output_dir / 'lf_training_pool', output_format)
+        save_dataframe(all_events.iloc[hf_training_rows].reset_index(drop=True), output_dir / 'hf_training_pool', output_format)
+        save_dataframe(all_events.iloc[hf_validation_rows].reset_index(drop=True), output_dir / 'hf_validation_pool', output_format)
     else:
         print(f"Verbose set to false, skipping saving of prepared events and pools")
     bin_table_by_theta = pd.concat(bin_table_parts, ignore_index=True, sort=False) if bin_table_parts else pd.DataFrame()
@@ -812,9 +861,9 @@ def prepare_energy_cnp_data(config: PreparationConfig | str | Path, *, manifest_
         files_loaded=files_loaded,
         total_rows_loaded=total_rows_loaded,
         total_events_prepared=len(all_events),
-        lf_training_pool=lf_training_pool,
-        hf_training_pool=hf_training_pool,
-        hf_validation_pool=hf_validation_pool,
+        lf_training_pool=lf_training_rows,
+        hf_training_pool=hf_training_rows,
+        hf_validation_pool=hf_validation_rows,
         block_summaries=block_summaries,
         energy_cfg=config.energy,
         validation_fraction=validation_fraction,

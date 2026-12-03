@@ -10,6 +10,7 @@ __pycache__/
 # Simulation / ML data
 data/**/
 outputs/**/
+**/*Results
 
 # Generated data files
 *.h5
