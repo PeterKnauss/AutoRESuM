@@ -1,0 +1,32 @@
+# Smoke test CNP: tiny model, a few steps. Checks that training and prediction run, not that they are good.
+
+[run]
+seed = 42
+device = "auto"
+
+[training]
+epochs = 1
+use_full_epochs = false
+steps_per_epoch = 60
+monitor_every = 30
+batch_size = 512
+warmup_steps = 10
+warmup_pool_size = 4
+
+[context]
+ratio = 0.3333333333333333
+mode = "random"
+inference_size = 1024
+
+[model]
+representation_dim = 32
+hidden_dim = 64
+dropout = 0.10
+
+[optimizer]
+learning_rate = 1.0e-3
+weight_decay = 0.0
+
+[prediction]
+mc_samples = 5
+chunk_size = 20000

@@ -1,0 +1,33 @@
+# Shell target: which nested cylindrical shell each interaction lands in.
+# Smoke test version: small blocks.
+# Input data and output folders come from the run (outputs/<run>/sim/train -> outputs/<run>/shell/).
+
+[data]
+output_format = "csv"
+# max_rows_per_file = 750000  # Optional. Leave out to read every row.
+
+[shell]
+n_shells = 100
+scale_power = 0.3333333333333333  # shell i boundary = (R, Z) * (i / n_shells)^scale_power
+min_candidate_events = 1
+
+[split]
+validation_fraction = 0.40  # fraction of HF events held out for CNP / MF-GP validation
+random_seed = 42
+
+[blocks]
+lf_block_size = 1000
+hf_block_size = 2000
+# validation_block_size = 100000  # Leave out to use hf_block_size (also used for holdout blocks).
+
+[provider]
+files_per_batch_train = 8
+files_per_batch_validation = 4
+cache_training_files = true
+
+[loss]
+sigma = 1.25          # Gaussian width (in shells) of the smoothed target
+hard_fraction = 0.50  # 1.0 = plain cross entropy
+use_class_weights = false
+class_weight_beta = 0.50
+class_weight_max = 20.0

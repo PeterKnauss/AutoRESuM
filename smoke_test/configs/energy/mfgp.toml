@@ -1,0 +1,24 @@
+# MF-GP settings for the energy target. Files are written to outputs/<run>/energy/mfgp/.
+
+# The MF-GP scalar (ROI efficiency) is set by [energy] target_energy / target_half_width in target.toml.
+
+[run]
+random_state = 42
+verbose = true
+
+[training]
+min_lf_points = 4
+min_hf_points = 4
+require_axis_span = true
+
+[model]
+alpha_lf_floor = 0.25
+alpha_hf = 0.25
+kernel_noise = 1e-9
+kernel_noise_lim = [1e-10, 1e-3]
+
+[prediction]
+sigma = 1.0
+chunk_size = 1
+progress = true
+save_predictions = true

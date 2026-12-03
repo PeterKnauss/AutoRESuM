@@ -1,0 +1,44 @@
+# Energy target: energy each event deposits inside an inner (fiducial) volume.
+# Smoke test version: small blocks (energy rows are events, about 3x fewer than shell rows, which are interactions).
+# Input data and output folders come from the run (outputs/<run>/sim/train -> outputs/<run>/energy/).
+
+[data]
+output_format = "csv"
+# max_rows_per_file = 100000  # Optional. Leave out to read every row.
+
+[energy]
+inner_fraction = 0.8   # inner volume = this fraction of the detector volume (R and Z scaled by its cube root)
+
+n_energy_bins = 100
+energy_min = 0.0
+energy_max = 3.5
+energy_column = "ETPC"
+energy_unit = "MeV"
+
+# The MF-GP scalar is the probability summed over this energy window.
+# Smoke test: Bi-214's strongest line (609 keV, ~45% of gammas) instead of 2.447 MeV (~1.5%), so the
+# few events simulated here still put something in the ROI.
+target_energy = 0.609
+target_half_width = 0.05
+
+[split]
+validation_fraction = 0.40
+random_seed = 42
+
+[blocks]
+lf_block_size = 200
+hf_block_size = 400
+# validation_block_size = 10000  # Leave out to use hf_block_size (also used for holdout blocks).
+progress = true
+
+[provider]
+files_per_batch_train = 8
+files_per_batch_validation = 4
+cache_training_files = true
+
+[loss]
+sigma = 1.25
+hard_fraction = 0.50
+use_class_weights = false
+class_weight_beta = 0.50
+class_weight_max = 20.0

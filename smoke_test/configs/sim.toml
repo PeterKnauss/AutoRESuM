@@ -1,0 +1,40 @@
+# Smoke test: a handful of small geometries so the whole pipeline runs in minutes.
+
+[design]
+mass_min_t = 55.0
+mass_max_t = 85.0
+aspect_min = 0.7
+aspect_max = 1.4
+lxe_density_t_per_m3 = 2.953
+seed = 44
+
+[[sets]]
+name = "LF train"
+n_geometries = 6
+n_events = 3_000
+fidelity = 0
+holdout = false
+
+[[sets]]
+name = "HF train"
+n_geometries = 4
+n_events = 6_000
+fidelity = 1
+holdout = false
+
+[[sets]]
+name = "HF holdout"
+n_geometries = 2
+n_events = 6_000
+fidelity = 1
+holdout = true
+
+[geant4]
+source_mode = "lines"
+line_table = "Bi214_lines.txt"
+energy_cut_keV = 0.05
+random_seed = 2026
+
+[convert]
+cluster_distance_mm = 5.0
+etpc_min = 0.01
