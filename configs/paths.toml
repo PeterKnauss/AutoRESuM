@@ -1,4 +1,4 @@
-# Machine paths (relative to the repo root). Override per machine in configs/paths.local.toml.
+# Machine paths (relative to the repo root).
 
 # Parent of the run folders; point at the data disk on the server. $XLZD_OUTPUTS overrides it.
 outputs_root = "outputs"

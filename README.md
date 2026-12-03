@@ -15,7 +15,7 @@ configs/energy/  ──► 03_energy ──► prepare → CNP → MF-GP → hol
 
 ```
 configs/            every setting, one file per stage
-  paths.toml          machine paths (outputs folder, geant4.sh); override per machine in paths.local.toml
+  paths.toml          machine paths (outputs folder, geant4.sh)
   sim.toml            geometry design, events per set, source, clustering
   shell/, energy/     target.toml (labels, split, blocks, loss), cnp.toml, mfgp.toml
 xlzd/               the package (pip install -e .)
@@ -35,7 +35,7 @@ pip install -e .                  # Python ≥ 3.10
 ```
 
 Geant4 11.x (developed with 11.4.1) with its radioactive-decay data, CMake and a C++17 compiler. Either start
-Jupyter from a shell that has sourced `geant4.sh`, or set `geant4_setup` in `configs/paths.local.toml`:
+Jupyter from a shell that has sourced `geant4.sh`, or set `geant4_setup` in `configs/paths.toml`:
 
 ```toml
 outputs_root = "/home/klz/Data/pknauss/XLZD_outputs"   # run folders are large; put them on the data disk

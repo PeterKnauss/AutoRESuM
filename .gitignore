@@ -1,5 +1,5 @@
 # Run outputs (simulation data, prepared HDF5, models, plots)
-outputs/
+/outputs
 
 # Geant4 builds and scratch
 xlzd/sim/build/
@@ -31,6 +31,3 @@ dist/
 Thumbs.db
 .vscode/
 .idea/
-
-# Machine-specific path overrides
-configs/paths.local.toml

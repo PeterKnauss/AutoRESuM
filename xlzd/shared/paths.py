@@ -94,12 +94,9 @@ class Run:
         self.root = self.outputs_root / self.name
 
     def _machine_settings(self) -> dict:
-        """configs/paths.toml, overridden by configs/paths.local.toml if present."""
-        settings: dict = {}
-        for name in ("paths.toml", "paths.local.toml"):
-            if (CONFIGS_DIR / name).exists():
-                settings.update(load_toml(CONFIGS_DIR / name))
-        return settings
+        """Machine paths from configs/paths.toml."""
+        path = CONFIGS_DIR / "paths.toml"
+        return load_toml(path) if path.exists() else {}
 
     # --- sim -----------------------------------------------------------------------------------------------
     @property
