@@ -1,0 +1,47 @@
+# Geometry design and Geant4 settings for the sweep.
+# Output: outputs/<run>/sim/train/ and outputs/<run>/sim/holdout/ (CSVs + file_manifest.csv).
+
+[design]
+# Latin hypercube in (LXe mass, aspect ratio = half-height / radius), converted to whole-mm radius and half-height
+mass_min_t = 55.0
+mass_max_t = 85.0
+aspect_min = 0.7            # sampled log-uniformly
+aspect_max = 1.4
+lxe_density_t_per_m3 = 2.953
+seed = 44                   # set k (0, 1, 2, ... in the order below) uses seed + k.
+                            # 44 keeps every holdout geometry at least 0.03 (unit design box) from any training one.
+
+# One block per geometry set. Holdout sets are written to sim/holdout/ and never enter training.
+[[sets]]
+name = "LF train"
+n_geometries = 100
+n_events = 50_000
+fidelity = 0
+holdout = false
+
+[[sets]]
+name = "HF train"
+n_geometries = 20
+n_events = 1_500_000
+fidelity = 1
+holdout = false
+
+[[sets]]
+name = "HF holdout"
+n_geometries = 10
+n_events = 1_500_000
+fidelity = 1
+holdout = true
+
+[geant4]
+source_mode = "lines"            # "lines" (gamma energies drawn from a line table), "mono" (2.447 MeV), or "ion"
+line_table = "Bi214_lines.txt"   # file in xlzd/sim/line_tables/ (make new ones with notebooks/line_tables.ipynb)
+# isotope = "Bi214"              # ion mode only
+energy_cut_keV = 0.05            # deposits below this are not recorded
+random_seed = 2026               # each geometry gets its own stream derived from this
+# Extra macro commands, added after the source settings, e.g.:
+# extra_macro = ["/generator/angular cosine", "/detector/correctDepositPosition true"]
+
+[convert]
+cluster_distance_mm = 5.0        # deposits closer than this in one event form one cluster
+etpc_min = 0.01                  # MeV; clusters below this are dropped

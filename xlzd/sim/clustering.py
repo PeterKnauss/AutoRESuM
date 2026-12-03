@@ -1,3 +1,10 @@
+"""Cluster the per-step deposits of a simulation ROOT file into per-event clusters and write them as CSV.
+
+Deposits within ``distance`` (default 5 mm) of each other in one event are merged into one cluster at their
+energy-weighted centroid. Output columns: clusterID, eventID, sx, sy, sz, x, y, z, ETPC, nDeposits, nTracks,
+then E0, dirX, dirY, dirZ, weight, nGamma, eGammaSum from the LXeEvents tree. Coordinates are as simulated
+(centred on the origin); xlzd.sim.convert shifts them for the model.
+"""
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import csv

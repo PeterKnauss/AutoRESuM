@@ -11,3 +11,6 @@ file(GLOB headers ${PROJECT_SOURCE_DIR}/include/*.hh)
 
 add_executable(XLZD_LXe main.cc ${sources} ${headers})
 target_link_libraries(XLZD_LXe ${Geant4_LIBRARIES})
+
+# Interactive mode (no macro argument) runs vis.mac from the working directory
+configure_file(${PROJECT_SOURCE_DIR}/vis.mac ${PROJECT_BINARY_DIR}/vis.mac COPYONLY)
