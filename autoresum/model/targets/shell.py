@@ -14,9 +14,9 @@ import numpy as np
 import pandas as pd
 from tqdm.auto import tqdm
 
-from xlzd.model import cnp, mfgp
-from xlzd.model.losses import inverse_frequency_class_weights, ordinal_classification_loss
-from xlzd.model.targets.common import (
+from autoresum.model import cnp, mfgp
+from autoresum.model.losses import inverse_frequency_class_weights, ordinal_classification_loss
+from autoresum.model.targets.common import (
     DIRECTION_HEADERS,
     E0_REF,
     ENERGY_INPUT_HEADERS,
@@ -45,11 +45,11 @@ from xlzd.model.targets.common import (
     split_hf_training_validation,
     split_hf_training_validation_indices,
 )
-from xlzd.shared.config import EVENT_ID_COLUMN, FileLoadConfig, OutputConfig, SamplingConfig
-from xlzd.shared.coords import Z_FROM_CENTER_COLUMN, add_centered_z_coordinate
-from xlzd.shared.io import load_event_file, save_dataframe
-from xlzd.shared.paths import MANIFEST_NAME, Run, TargetPaths
-from xlzd.shared.timing import finish_stage, log_stage
+from autoresum.shared.config import EVENT_ID_COLUMN, FileLoadConfig, OutputConfig, SamplingConfig
+from autoresum.shared.coords import Z_FROM_CENTER_COLUMN, add_centered_z_coordinate
+from autoresum.shared.io import load_event_file, save_dataframe
+from autoresum.shared.paths import MANIFEST_NAME, Run, TargetPaths
+from autoresum.shared.timing import finish_stage, log_stage
 
 TARGET = "shell"
 TARGET_COLUMN = "target_shell"
@@ -136,7 +136,7 @@ def print_summary(
     shell_cfg: ShellConfig,
     validation_fraction: float,
 ) -> None:
-    print("\n=== XLZD Cylindrical Shell Summary ===")
+    print("\n=== Cylindrical Shell Summary ===")
     print(f"Total files loaded: {len(files_loaded)}")
     print(f"Total events loaded: {total_events_loaded:,}")
     print(f"Shell classes: {shell_cfg.n_shells:,}")

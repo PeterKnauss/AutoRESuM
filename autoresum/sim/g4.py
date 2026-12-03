@@ -13,7 +13,7 @@ SIM_DIR = Path(__file__).resolve().parent
 GEANT4_DIR = SIM_DIR / "geant4"
 BUILD_ROOT = SIM_DIR / "build"
 LINE_TABLES_DIR = SIM_DIR / "line_tables"
-EXECUTABLE_NAME = "XLZD_LXe"
+EXECUTABLE_NAME = "AutoRESuM"
 ROOT_OUTPUT_NAME = "LXe_output.root"  # written by the simulation into its working directory (src/run.cc)
 
 
@@ -29,8 +29,8 @@ def build_dir() -> Path:
 
 
 def executable() -> Path:
-    """The simulation binary for this machine. $XLZD_G4_EXECUTABLE overrides it (the smoke test uses this)."""
-    override = os.environ.get("XLZD_G4_EXECUTABLE")
+    """The simulation binary for this machine. $AUTORESUM_G4_EXECUTABLE overrides it (the smoke test uses this)."""
+    override = os.environ.get("AUTORESUM_G4_EXECUTABLE")
     return Path(override) if override else build_dir() / EXECUTABLE_NAME
 
 
@@ -39,7 +39,7 @@ def require_executable() -> Path:
     if not path.exists():
         raise FileNotFoundError(
             f"No Geant4 build for this machine ({platform_tag()}) at {path}. "
-            "Run xlzd.sim.g4.build(...) first (notebooks/01_sim.ipynb, 'Build')."
+            "Run autoresum.sim.g4.build(...) first (notebooks/01_sim.ipynb, 'Build')."
         )
     return path
 
@@ -52,8 +52,8 @@ def _with_setup(cmd: Sequence[str], setup: Path | None) -> tuple[list[str], dict
     setup = Path(setup)
     if not setup.exists():
         raise FileNotFoundError(f"geant4_setup does not exist: {setup}")
-    env["XLZD_GEANT4_SETUP"] = str(setup)
-    wrapped = ["bash", "-c", 'source "$XLZD_GEANT4_SETUP" >/dev/null 2>&1 && exec "$@"', "bash", *map(str, cmd)]
+    env["AUTORESUM_GEANT4_SETUP"] = str(setup)
+    wrapped = ["bash", "-c", 'source "$AUTORESUM_GEANT4_SETUP" >/dev/null 2>&1 && exec "$@"', "bash", *map(str, cmd)]
     return wrapped, env
 
 
@@ -97,7 +97,7 @@ def run_macro(macro: Path, *, cwd: Path, setup: Path | None = None, log_path: Pa
 
 
 def line_table_path(name: str | Path) -> Path:
-    """A line table by file name (looked up in xlzd/sim/line_tables/) or by path."""
+    """A line table by file name (looked up in autoresum/sim/line_tables/) or by path."""
     path = Path(name)
     if path.is_absolute() or path.exists():
         return path.resolve()

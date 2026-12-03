@@ -33,7 +33,7 @@ holdout = true
 
 [geant4]
 source_mode = "lines"            # "lines" (energies from a line table), "mono" (2.447 MeV) or "ion"
-line_table = "Bi214_lines.txt"   # in xlzd/sim/line_tables/
+line_table = "Bi214_lines.txt"   # in autoresum/sim/line_tables/
 # isotope = "Bi214"              # ion mode only
 energy_cut_keV = 0.05            # deposits below this are not recorded
 random_seed = 2026               # each geometry gets its own stream derived from this

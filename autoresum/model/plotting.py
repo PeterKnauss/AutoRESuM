@@ -13,12 +13,12 @@ from scipy.optimize import curve_fit
 from matplotlib.colors import LogNorm
 from matplotlib.ticker import FuncFormatter
 
-from xlzd.model.targets.shell import (
+from autoresum.model.targets.shell import (
     ShellConfig,
     build_shell_table,
     positive_shells_for_block,
 )
-from xlzd.shared.coords import add_centered_z_coordinate
+from autoresum.shared.coords import add_centered_z_coordinate
 
 
 # -----------------------------------------------------------------------------

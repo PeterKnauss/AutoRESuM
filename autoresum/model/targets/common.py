@@ -9,8 +9,8 @@ from typing import Iterator, Sequence
 import numpy as np
 import pandas as pd
 
-from xlzd.model import cnp, mfgp
-from xlzd.shared.paths import MANIFEST_NAME
+from autoresum.model import cnp, mfgp
+from autoresum.shared.paths import MANIFEST_NAME
 
 THETA_HEADERS = ["detector_R", "detector_Z"]
 POSITION_HEADERS = ["s_r", "s_z_from_center"]

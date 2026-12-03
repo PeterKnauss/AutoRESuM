@@ -15,7 +15,7 @@ except ModuleNotFoundError:  # Python < 3.11
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CONFIGS_DIR = REPO_ROOT / "configs"
-OUTPUTS_ENV = "XLZD_OUTPUTS"
+OUTPUTS_ENV = "AUTORESUM_OUTPUTS"
 MANIFEST_NAME = "file_manifest.csv"
 TARGETS = ("shell", "energy")
 

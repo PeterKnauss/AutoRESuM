@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Toy stand-in for the XLZD_LXe binary: same macro in, same ROOT trees out. For testing without Geant4 only."""
+"""Toy stand-in for the AutoRESuM Geant4 binary: same macro in, same ROOT trees out. For testing without Geant4 only."""
 
 import re
 import sys

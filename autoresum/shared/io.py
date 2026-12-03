@@ -1,4 +1,4 @@
-"""Input/output helpers for XLZD event files."""
+"""Input/output helpers for simulation event files."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from typing import Optional, Sequence
 import numpy as np
 import pandas as pd
 
-from xlzd.shared.config import EVENT_ID_COLUMN, EXPECTED_COLUMNS
+from autoresum.shared.config import EVENT_ID_COLUMN, EXPECTED_COLUMNS
 
 def _try_read_table(path: Path, nrows: Optional[int]) -> pd.DataFrame:
     """Read a tabular event file with a couple of delimiter/header strategies."""

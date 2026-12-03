@@ -23,12 +23,12 @@ def main() -> int:
     if args.fake_geant4:
         fake = SMOKE_DIR / "fake_geant4.py"
         fake.chmod(fake.stat().st_mode | 0o111)
-        os.environ["XLZD_G4_EXECUTABLE"] = str(fake)
+        os.environ["AUTORESUM_G4_EXECUTABLE"] = str(fake)
 
-    from xlzd import Run
-    from xlzd.model.targets import energy, shell
-    from xlzd.sim import g4
-    from xlzd.sim.sweep import run_sweep
+    from autoresum import Run
+    from autoresum.model.targets import energy, shell
+    from autoresum.sim import g4
+    from autoresum.sim.sweep import run_sweep
 
     run = Run("smoke_test_fake" if args.fake_geant4 else "smoke_test", configs_dir=SMOKE_DIR / "configs")
     if run.root.exists():

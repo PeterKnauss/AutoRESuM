@@ -13,9 +13,9 @@ import numpy as np
 import pandas as pd
 from tqdm.auto import tqdm
 
-from xlzd.model import cnp, mfgp
-from xlzd.model.losses import inverse_frequency_class_weights, ordinal_classification_loss
-from xlzd.model.targets.common import (
+from autoresum.model import cnp, mfgp
+from autoresum.model.losses import inverse_frequency_class_weights, ordinal_classification_loss
+from autoresum.model.targets.common import (
     DIRECTION_HEADERS,
     E0_REF,
     ENERGY_INPUT_HEADERS,
@@ -44,11 +44,11 @@ from xlzd.model.targets.common import (
     split_hf_training_validation_indices,
     uses_full_epochs,
 )
-from xlzd.shared.config import EVENT_ID_COLUMN, FileLoadConfig, OutputConfig, SamplingConfig
-from xlzd.shared.coords import INITIAL_Z_FROM_CENTER_COLUMN, Z_FROM_CENTER_COLUMN, add_centered_z_coordinate
-from xlzd.shared.io import load_event_file, save_dataframe
-from xlzd.shared.paths import MANIFEST_NAME, Run, TargetPaths
-from xlzd.shared.timing import finish_stage, log_stage
+from autoresum.shared.config import EVENT_ID_COLUMN, FileLoadConfig, OutputConfig, SamplingConfig
+from autoresum.shared.coords import INITIAL_Z_FROM_CENTER_COLUMN, Z_FROM_CENTER_COLUMN, add_centered_z_coordinate
+from autoresum.shared.io import load_event_file, save_dataframe
+from autoresum.shared.paths import MANIFEST_NAME, Run, TargetPaths
+from autoresum.shared.timing import finish_stage, log_stage
 
 TARGET = 'energy'
 TARGET_COLUMN = 'energy_bin'
@@ -162,7 +162,7 @@ def print_summary(
     hf_validation_pool: pd.DataFrame | np.ndarray, block_summaries: dict[str, dict[str, int | tuple[int, int]]],
     energy_cfg: EnergyConfig, validation_fraction: float,
 ) -> None:
-    print('\n=== XLZD Fiducial Energy Distribution Summary ===')
+    print('\n=== Fiducial Energy Distribution Summary ===')
     print(f'Total files loaded: {len(files_loaded)}')
     print(f'Total raw rows loaded: {total_rows_loaded:,}')
     print(f'Total event rows prepared: {total_events_prepared:,}')

@@ -18,7 +18,7 @@ namespace
 
     void Fatal(const char* where, const std::string& message)
     {
-        G4Exception(where, "XLZD001", FatalException, message.c_str());
+        G4Exception(where, "AutoRESuM001", FatalException, message.c_str());
     }
 
     // Provisional hand-entered tables (intensity in % per decay). For production use a file from notebooks/line_tables.ipynb.

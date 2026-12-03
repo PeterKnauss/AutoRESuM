@@ -2,7 +2,7 @@
 /outputs
 
 # Geant4 builds and scratch
-xlzd/sim/build/
+autoresum/sim/build/
 *.root
 
 # Generated data / model files anywhere else

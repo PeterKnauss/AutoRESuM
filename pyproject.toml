@@ -3,9 +3,9 @@ requires = ["setuptools>=64"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "xlzd"
+name = "autoresum"
 version = "0.1.0"
-description = "XLZD Geant4 simulation + CNP/MF-GP surrogate pipeline"
+description = "AutoRESuM: Geant4 simulation + CNP/MF-GP surrogate pipeline"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -27,7 +27,7 @@ notebooks = ["jupyter", "ipykernel"]
 parquet = ["pyarrow"]
 
 [tool.setuptools.packages.find]
-include = ["xlzd*"]
+include = ["autoresum*"]
 
 [tool.setuptools.package-data]
-"xlzd.sim" = ["line_tables/*.txt"]
+"autoresum.sim" = ["line_tables/*.txt"]

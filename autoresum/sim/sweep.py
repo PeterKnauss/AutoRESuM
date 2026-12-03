@@ -11,11 +11,11 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from xlzd.shared.paths import Run
-from xlzd.sim import g4
-from xlzd.sim.clustering import cluster_lxe_csv
-from xlzd.sim.manifest import add_to_manifest, file_name, read_manifest
-from xlzd.sim.design import sample_design
+from autoresum.shared.paths import Run
+from autoresum.sim import g4
+from autoresum.sim.clustering import cluster_lxe_csv
+from autoresum.sim.manifest import add_to_manifest, file_name, read_manifest
+from autoresum.sim.design import sample_design
 
 
 @dataclass(frozen=True)

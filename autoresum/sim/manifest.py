@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from xlzd.shared.paths import MANIFEST_NAME
+from autoresum.shared.paths import MANIFEST_NAME
 
 MANIFEST_COLUMNS = ["filename", "R", "Z", "fidelity"]
 

@@ -1,4 +1,6 @@
-# XLZD simulation + CNP/MF-GP surrogate
+# AutoRESuM
+
+Agent-led simulation and RESuM-style surrogate modelling for liquid-xenon detectors.
 
 One pipeline from Geant4 to surrogate model. A Geant4 sweep simulates gammas in liquid-xenon
 detectors of many sizes. A Conditional Neural Process (CNP) learns the event-level distribution, and a
@@ -18,7 +20,7 @@ configs/            every setting, one file per stage
   paths.toml          machine paths (outputs folder, geant4.sh)
   sim.toml            geometry design, events per set, source, clustering
   shell/, energy/     target.toml (labels, split, blocks, loss), cnp.toml, mfgp.toml
-xlzd/               the package (pip install -e .)
+autoresum/               the package (pip install -e .)
   sim/                Geant4 source (geant4/), line tables, build, design, sweep, clustering, manifests
   model/              cnp.py, mfgp.py (physics-agnostic), losses.py, plotting.py
     targets/          shell.py, energy.py (physics layers) + common.py (what they share)
@@ -38,18 +40,18 @@ Geant4 11.x (developed with 11.4.1) with its radioactive-decay data, CMake and a
 Jupyter from a shell that has sourced `geant4.sh`, or set `geant4_setup` in `configs/paths.toml`:
 
 ```toml
-outputs_root = "/home/klz/Data/pknauss/XLZD_outputs"   # run folders are large; put them on the data disk
+outputs_root = "/home/klz/Data/pknauss/AutoRESuM_outputs"   # run folders are large; put them on the data disk
 geant4_setup = "/path/to/geant4/bin/geant4.sh"
 ```
 
-`XLZD_OUTPUTS=/some/folder` overrides `outputs_root` for one session.
+`AUTORESUM_OUTPUTS=/some/folder` overrides `outputs_root` for one session.
 
 ## Running
 
 Every notebook starts with `RUN_NAME = "..."`. Everything it makes goes to `outputs/<RUN_NAME>/`, including a
 copy of every config it used (`outputs/<RUN_NAME>/configs/`). A new name starts a clean run.
 
-1. **`01_sim`** builds Geant4 for this machine (once, into `xlzd/sim/build/`), samples the geometries, and runs the
+1. **`01_sim`** builds Geant4 for this machine (once, into `autoresum/sim/build/`), samples the geometries, and runs the
    sweep. The sweep resumes: geometries already in a manifest are skipped.
 2. **`02_shell`**, **`03_energy`**: prepare → train CNP → predict CNP → train/validate MF-GP → `predict_holdout`.
    Each section reads its inputs from disk, so after a restart you can run Setup and jump to any section.
@@ -58,9 +60,9 @@ copy of every config it used (`outputs/<RUN_NAME>/configs/`). A new name starts 
 The same stages from Python:
 
 ```python
-from xlzd import Run
-from xlzd.sim.sweep import run_sweep
-from xlzd.model.targets import shell
+from autoresum import Run
+from autoresum.sim.sweep import run_sweep
+from autoresum.model.targets import shell
 
 run = Run("band_v1")
 run_sweep(run, n_workers=4)
@@ -82,7 +84,7 @@ assumes: no conversion step.
 for each one. Holdout geometries are never trained on.
 
 **Source.** `source_mode` in `sim.toml`: `lines` (default; one gamma per event drawn from a line table),
-`mono` (2.447 MeV), or `ion` (Geant4 decays a nucleus). Line tables live in `xlzd/sim/line_tables/`, and
+`mono` (2.447 MeV), or `ion` (Geant4 decays a nucleus). Line tables live in `autoresum/sim/line_tables/`, and
 `notebooks/line_tables.ipynb` makes new ones for any isotope.
 
 ## Model
@@ -102,7 +104,7 @@ training data and compares the CNP and MF-GP with their truth.
 To add a target, copy the structure of `targets/shell.py`. You need a labelling function, an HDF5 pool, the
 CNP → MF-GP collapse, and the stage functions (`prepare`, `train_cnp`, `predict_cnp`, `train_mfgp`,
 `validate_mfgp`, `predict_holdout`). Add its folder under `configs/` and its name to `TARGETS` in
-`xlzd/shared/paths.py`.
+`autoresum/shared/paths.py`.
 
 ## Outputs
 
